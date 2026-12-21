@@ -388,6 +388,19 @@ unsafe fn opus_ctl_get(ctl: OpusCtl, encoder: *mut c_void, request: i32, output:
     }
 }
 
+fn opus_ctl_readback_match_mask(requested: &[i32; 7], readback: &[i32; 8], get_success_mask: usize) -> usize {
+    let mut match_mask = 0usize;
+    for index in 0..7 {
+        let readback_index = index + 1; // GET index zero is encoder application.
+        if (get_success_mask & (1usize << readback_index)) != 0
+            && requested[index] == readback[readback_index]
+        {
+            match_mask |= 1usize << index;
+        }
+    }
+    match_mask
+}
+
 fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config) {
     OPUS_CTL_APPLY_CALLS.fetch_add(1, Ordering::Relaxed);
     let requested_channels = if encoded_channels == 2 { 2 } else { 1 };
@@ -440,18 +453,21 @@ fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config)
         opus_ctl_get(ctl, encoder, OPUS_GET_FORCE_CHANNELS_REQUEST, &OPUS_CTL_LAST_READBACK[7], 7);
     }
 
-    // Compare each applied SET value with its corresponding successful GET.
-    // GET index zero is application; the seven requested controls start at one.
+    // Compare requested values with readbacks only when the matching GET succeeded.
+    let requested_snapshot = requested;
+    let readback_snapshot = [
+        OPUS_CTL_LAST_READBACK[0].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[1].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[2].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[3].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[4].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[5].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[6].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[7].load(Ordering::Acquire),
+    ];
     let get_success = OPUS_CTL_LAST_GET_SUCCESS_MASK.load(Ordering::Acquire);
-    for index in 0..7 {
-        let readback_index = index + 1;
-        if (get_success & (1usize << readback_index)) != 0
-            && OPUS_CTL_LAST_REQUESTED[index].load(Ordering::Acquire)
-                == OPUS_CTL_LAST_READBACK[readback_index].load(Ordering::Acquire)
-        {
-            OPUS_CTL_LAST_READBACK_MATCH_MASK.fetch_or(1usize << index, Ordering::AcqRel);
-        }
-    }
+    let match_mask = opus_ctl_readback_match_mask(&requested_snapshot, &readback_snapshot, get_success);
+    OPUS_CTL_LAST_READBACK_MATCH_MASK.store(match_mask, Ordering::Release);
 }
 
 fn reset_opus_ctl_stats() {
@@ -983,4 +999,36 @@ mod tests {
         assert!(pcm[0].abs() < 1.0);
         assert!(pcm[1].abs() < 1.0);
     }
+    #[test]
+    fn opus_get_request_ids_match_libopus_encoder_ctls() {
+        assert_eq!(
+            [
+                OPUS_GET_APPLICATION_REQUEST,
+                OPUS_GET_BITRATE_REQUEST,
+                OPUS_GET_VBR_REQUEST,
+                OPUS_GET_BANDWIDTH_REQUEST,
+                OPUS_GET_COMPLEXITY_REQUEST,
+                OPUS_GET_DTX_REQUEST,
+                OPUS_GET_FORCE_CHANNELS_REQUEST,
+                OPUS_GET_SIGNAL_REQUEST,
+            ],
+            [4001, 4003, 4007, 4009, 4011, 4017, 4023, 4025]
+        );
+    }
+
+    #[test]
+    fn opus_ctl_match_mask_requires_successful_matching_readbacks() {
+        let requested = [256_000, 10, 1, 0, 1105, 3002, 2];
+        let readback = [2049, 256_000, 10, 1, 0, 1105, 3002, 2];
+        assert_eq!(opus_ctl_readback_match_mask(&requested, &readback, 0xff), 0x7f);
+
+        let mut mismatch = readback;
+        mismatch[3] = 0;
+        assert_eq!(opus_ctl_readback_match_mask(&requested, &mismatch, 0xff), 0x7b);
+
+        // If the bandwidth GET (bit 5) failed, its matching SET value is not
+        // credited in the SET/GET match mask (bandwidth is match bit 4).
+        assert_eq!(opus_ctl_readback_match_mask(&requested, &readback, 0xff & !(1 << 5)), 0x6f);
+    }
+
 }
