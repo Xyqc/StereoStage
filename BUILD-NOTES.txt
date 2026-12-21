@@ -19,9 +19,16 @@ format and high-level Phoenix stereo request path remain unchanged.
 - Replace the single per-thread Opus DSP state with a bounded four-slot LRU cache
   per encode thread. Each cached encoder retains its own Classic delay or Diffuse
   all-pass history and scratch buffer when encoder calls are interleaved.
-- Count cache hits, misses, evictions and algorithm-state resets in root native
-  status. Evictions should remain zero in the normal two-encoder Phoenix path.
-- Add a Windows unit test for interleaved encoder history retention and LRU reuse.
+- Count cache hits, misses, LRU evictions, algorithm switches and non-finite
+  input resets in root native status. Evictions should remain zero in the normal
+  two-encoder Phoenix path.
+- Key cached state by encoder address plus a registration generation, so a newly
+  created encoder does not inherit filter history when its allocator reuses a
+  pointer from a destroyed encoder.
+- The four-slot cache is per encode thread; it does not transfer filter history
+  if Phoenix migrates an encoder between threads.
+- Add a Windows unit test for interleaved encoder history retention, pointer reuse,
+  and LRU reuse.
 - Make the Windows build script run Cargo tests before building the release DLL.
 - Expected Rust suite total: sixteen tests. Cargo output and 0.8.2 runtime telemetry
   still need maintainer verification.
