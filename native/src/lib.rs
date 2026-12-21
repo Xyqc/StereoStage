@@ -261,6 +261,7 @@ impl OpusFloatDspState {
         pcm: *const f32,
         frames: usize,
         alpha: f32,
+        record_metrics: bool,
     ) -> [bool; MAX_FRAME_SAMPLES / TRANSIENT_BLOCK_SAMPLES] {
         let mut muted_blocks = [false; MAX_FRAME_SAMPLES / TRANSIENT_BLOCK_SAMPLES];
         self.transient_side_input.resize(frames, 0.0);
@@ -279,9 +280,11 @@ impl OpusFloatDspState {
             let sample_count = end.saturating_sub(start).max(1) as f64;
             let mean_square = (energy / sample_count) as f32;
             let (muted, detected) = self.transient_gate.process_block_energy(mean_square);
-            TRANSIENT_GUARD_BLOCKS.fetch_add(1, Ordering::Relaxed);
-            if detected { TRANSIENT_GUARD_DETECTIONS.fetch_add(1, Ordering::Relaxed); }
-            if muted { TRANSIENT_GUARD_MUTED_BLOCKS.fetch_add(1, Ordering::Relaxed); }
+            if record_metrics {
+                TRANSIENT_GUARD_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                if detected { TRANSIENT_GUARD_DETECTIONS.fetch_add(1, Ordering::Relaxed); }
+                if muted { TRANSIENT_GUARD_MUTED_BLOCKS.fetch_add(1, Ordering::Relaxed); }
+            }
             if block_index < muted_blocks.len() {
                 muted_blocks[block_index] = muted;
             }
@@ -1229,7 +1232,7 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
                 let alpha = (-2.0 * std::f32::consts::PI * 300.0 / 48_000.0).exp();
                 let width = cfg.width.clamp(0.0, 2.0);
                 let transient_muted_blocks = if cfg.stereo_algorithm == 2 {
-                    Some(unsafe { state.prepare_transient_blocks(pcm, frames, alpha) })
+                    Some(unsafe { state.prepare_transient_blocks(pcm, frames, alpha, true) })
                 } else { None };
                 for frame in 0..frames {
                     let left = unsafe { *pcm.add(frame * 2) };
@@ -1313,7 +1316,7 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
                             let _ = state.diffuse_side_sample(mid, alpha);
                         }
                     } else if cfg.stereo_algorithm == 2 {
-                        let muted_blocks = unsafe { state.prepare_transient_blocks(pcm, frames, alpha) };
+                        let muted_blocks = unsafe { state.prepare_transient_blocks(pcm, frames, alpha, false) };
                         for frame in 0..frames {
                             let _ = state.diffuser.process_with_lengths(
                                 state.transient_side_input[frame],
