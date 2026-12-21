@@ -1,13 +1,13 @@
-StereoStage 0.7.9 — measured local Opus payload rate
-====================================================
+StereoStage 0.8.0 — Opus input and payload profiling
+===================================================
 
 Status
 ------
-The 0.7.9 branch stacks on 0.7.8, which builds on the 0.7.7 encoder-layout safety
-changes. The maintainer has built and loaded 0.7.9 on Windows and supplied a native
-status log confirming active Phoenix/Opus hooks, stereo packet TOCs, successful
-Opus CTL readbacks and the local payload-rate metric. The ten-test Cargo result was
-not included in that log. Version 0.7.6 remains the last version with documented
+The 0.8.0 branch stacks on the 0.7.9 Windows runtime-smoke-checked baseline. The
+0.8.0 source adds diagnostic-only input RMS and packet-size profiles and has not
+yet been built or runtime-tested on Windows. The maintainer's 0.7.9 status log
+confirmed active Phoenix/Opus hooks and successful Opus CTL readbacks; it did not
+include Cargo test output. Version 0.7.6 remains the last version with documented
 receiver-side WAV validation.
 
 0.7.9 runtime smoke check (Windows)
@@ -28,6 +28,18 @@ receiver-side WAV validation.
   average local payload rate of 27,542 bit/s. Last reported packet: 156 bytes.
 - This log confirms build/load and runtime smoke validation, but it does not
   include Cargo test output or a new receiver-side WAV recording.
+
+0.8.0 changes:
+- Add five input RMS buckets from the float samples at the Opus encode boundary.
+- Classify non-pseudo stereo-layout frames as already stereo, mono-like but below
+  the pseudo-stereo signal gate, or mono-like above the gate and not widened.
+- Add five transmitted payload packet-size buckets and per-session min/max/average
+  packet byte statistics, excluding Opus no-transmit returns (two bytes or fewer).
+- Count Phoenix OpusEncoder::new calls where the input mode was already stereo,
+  clarifying when zero forced constructor changes is the expected result.
+- Keep PCM processing, pseudo-stereo DSP and all encoder settings unchanged.
+- Add two unit tests for input-level and packet-size bucket boundaries; expected
+  Rust test-suite total is twelve.
 
 0.7.9 changes:
 - Aggregate Opus payload return bytes greater than two and successfully encoded
