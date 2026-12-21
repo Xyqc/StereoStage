@@ -1128,6 +1128,19 @@ unsafe fn process_capture_pcm16_copy(
     let right_gain = if cfg.balance < 0.0 { 1.0 + cfg.balance } else { 1.0 };
     let width = cfg.width.clamp(0.0, 2.0);
     let mono_source = context.source_channels == 1;
+    // The default mono-origin path has no capture-side operation to perform:
+    // gain and balance are neutral, limiting is off, and mono-to-stereo width
+    // is synthesized later at the Opus encoder boundary. Do not copy/replace
+    // every WASAPI packet just to average two channels that Windows already
+    // exposes in the negotiated stereo container. Keeping the original buffer
+    // also avoids introducing an unnecessary pointer-lifetime dependency.
+    if mono_source
+        && cfg.gain_db.abs() < f32::EPSILON
+        && cfg.balance.abs() < f32::EPSILON
+        && !cfg.limiter
+    {
+        return None;
+    }
     let sample_count = (frames as usize).saturating_mul(2);
 
     CAPTURE_DSP_STATE.with(|cell| {
