@@ -1143,7 +1143,6 @@ unsafe fn process_capture_pcm16_copy(
     // while the optional side signal is generated only at the Opus boundary.
     // Do not average, quantize, copy, limit, or otherwise rewrite these samples.
     if mono_source {
-        CAPTURE_MONO_PASSTHROUGH_PACKETS.fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let sample_count = (frames as usize).saturating_mul(2);
@@ -1202,6 +1201,12 @@ unsafe extern "system" fn capture_get_buffer_detour(this: *mut c_void, data: *mu
         let context = client_context(this);
         if context.flow == 1 && is_target_capture(&context) {
             CAPTURE_PACKETS.fetch_add(1, Ordering::Relaxed);
+            // Count mono-source packets before the PCM16 stereo-only processor
+            // rejects them, so the diagnostic passthrough counter covers the
+            // intended source-preserving path.
+            if context.channels == 1 && context.source_channels == 1 {
+                CAPTURE_MONO_PASSTHROUGH_PACKETS.fetch_add(1, Ordering::Relaxed);
+            }
             let frame_count = if frames.is_null() { 0 } else { unsafe { *frames } };
             let buffer_flags = if flags.is_null() { 0 } else { unsafe { *flags } };
             let buffer = if data.is_null() { ptr::null_mut() } else { unsafe { *data } };
