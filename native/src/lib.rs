@@ -45,13 +45,67 @@ const ENCODER_SLOTS: usize = 128;
 #[cfg(windows)]
 const OPUS_PSEUDO_DELAY_FRAMES: usize = 336; // 7 ms at 48 kHz
 
+const DIFFUSER_STAGE_LENGTHS: [usize; 4] = [149, 211, 263, 293];
+const DIFFUSER_STAGE_GAINS: [f32; 4] = [0.65, -0.65, 0.65, -0.65];
+const DIFFUSER_MAX_DELAY: usize = 293;
+const DIFFUSE_MODE_FADE_SAMPLES: usize = 480; // 10 ms at 48 kHz
+
+/// Four serial Schroeder all-pass sections. Each stage has unity magnitude
+/// response and a short incommensurate delay; the cascade turns the side path
+/// into a diffuse reflection pattern instead of one discrete Haas echo.
+struct AllpassDiffuser {
+    delay_lines: [[f32; DIFFUSER_MAX_DELAY]; 4],
+    cursors: [usize; 4],
+}
+
+impl AllpassDiffuser {
+    fn new() -> Self {
+        Self {
+            delay_lines: [[0.0; DIFFUSER_MAX_DELAY]; 4],
+            cursors: [0; 4],
+        }
+    }
+
+    fn reset(&mut self) {
+        for line in &mut self.delay_lines { line.fill(0.0); }
+        self.cursors.fill(0);
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        let mut value = input;
+        for stage in 0..DIFFUSER_STAGE_LENGTHS.len() {
+            let length = DIFFUSER_STAGE_LENGTHS[stage];
+            let gain = DIFFUSER_STAGE_GAINS[stage];
+            let cursor = self.cursors[stage];
+            let delayed = self.delay_lines[stage][cursor];
+            let output = delayed - gain * value;
+            self.delay_lines[stage][cursor] = value + gain * output;
+            self.cursors[stage] = if cursor + 1 >= length { 0 } else { cursor + 1 };
+            value = output;
+        }
+        value
+    }
+}
+
+#[inline]
+fn pseudo_stereo_pair(mid: f32, side: f32, width: f32) -> (f32, f32) {
+    let scaled_side = side * 0.16 * width.clamp(0.0, 2.0);
+    (mid + scaled_side, mid - scaled_side)
+}
+
 #[cfg(windows)]
 struct OpusFloatDspState {
     encoder: usize,
+    algorithm: i32,
     delay: [f32; OPUS_PSEUDO_DELAY_FRAMES],
     cursor: usize,
     previous_delayed: f32,
     highpass_state: f32,
+    diffuse_previous_input: f32,
+    diffuse_highpass_state: f32,
+    diffuser: AllpassDiffuser,
+    diffuse_fade_remaining: usize,
     scratch: Vec<f32>,
 }
 
@@ -60,21 +114,44 @@ impl OpusFloatDspState {
     fn new() -> Self {
         Self {
             encoder: 0,
+            algorithm: -1,
             delay: [0.0; OPUS_PSEUDO_DELAY_FRAMES],
             cursor: 0,
             previous_delayed: 0.0,
             highpass_state: 0.0,
+            diffuse_previous_input: 0.0,
+            diffuse_highpass_state: 0.0,
+            diffuser: AllpassDiffuser::new(),
+            diffuse_fade_remaining: 0,
             scratch: Vec::with_capacity(MAX_FRAME_SAMPLES * 2),
         }
     }
 
-    fn reset_for(&mut self, encoder: usize) {
-        self.encoder = encoder;
+    fn reset_filter_state(&mut self, algorithm: i32) {
+        self.algorithm = algorithm.clamp(0, 1);
         self.delay.fill(0.0);
         self.cursor = 0;
         self.previous_delayed = 0.0;
         self.highpass_state = 0.0;
+        self.diffuse_previous_input = 0.0;
+        self.diffuse_highpass_state = 0.0;
+        self.diffuser.reset();
+        self.diffuse_fade_remaining = if self.algorithm == 1 { DIFFUSE_MODE_FADE_SAMPLES } else { 0 };
+    }
+
+    fn reset_for(&mut self, encoder: usize, algorithm: i32) {
+        self.encoder = encoder;
+        self.reset_filter_state(algorithm);
         self.scratch.clear();
+    }
+
+    #[inline]
+    fn diffuse_side_sample(&mut self, mid: f32, alpha: f32) -> f32 {
+        let highpass = mid - self.diffuse_previous_input
+            + alpha * self.diffuse_highpass_state;
+        self.diffuse_previous_input = mid;
+        self.diffuse_highpass_state = highpass;
+        self.diffuser.process(highpass)
     }
 }
 
@@ -113,6 +190,7 @@ static STOP_WORKER: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static FORCE_STEREO: AtomicBool = AtomicBool::new(false);
 static LIMITER: AtomicBool = AtomicBool::new(true);
+static STEREO_ALGORITHM: AtomicI32 = AtomicI32::new(0);
 static MUSIC_SIGNAL: AtomicBool = AtomicBool::new(true);
 static GAIN_DB_BITS: AtomicUsize = AtomicUsize::new(0f32.to_bits() as usize);
 static WIDTH_BITS: AtomicUsize = AtomicUsize::new(1.0f32.to_bits() as usize);
@@ -244,6 +322,7 @@ struct Config {
     bitrate: i32,
     complexity: i32,
     music: bool,
+    stereo_algorithm: i32,
 }
 
 fn config() -> Config {
@@ -257,6 +336,7 @@ fn config() -> Config {
         bitrate: BITRATE.load(Ordering::Relaxed).clamp(16_000, 512_000),
         complexity: COMPLEXITY.load(Ordering::Relaxed).clamp(1, 10),
         music: MUSIC_SIGNAL.load(Ordering::Relaxed),
+        stereo_algorithm: STEREO_ALGORITHM.load(Ordering::Relaxed).clamp(0, 1),
     }
 }
 
@@ -286,10 +366,11 @@ fn update_config(raw: &str) -> String {
     BITRATE.store(parse_i32(fields.get(6), 256_000).clamp(16_000, 512_000), Ordering::Relaxed);
     COMPLEXITY.store(parse_i32(fields.get(7), 10).clamp(1, 10), Ordering::Relaxed);
     MUSIC_SIGNAL.store(parse_bool(fields[8]), Ordering::Relaxed);
+    STEREO_ALGORITHM.store(parse_i32(fields.get(9), 0).clamp(0, 1), Ordering::Relaxed);
     #[cfg(windows)]
     wasapi::set_force_stereo_mode(ENABLED.load(Ordering::Relaxed) && FORCE_STEREO.load(Ordering::Relaxed));
     wasapi::set_processing_enabled(ENABLED.load(Ordering::Relaxed));
-    "Configuration stored. This diagnostic build preserves the original WASAPI microphone capture format even in Force 2-channel mode; stereo send is isolated to the Phoenix/Opus path. Mono-origin capture remains untouched. Reconnect voice after changing channel mode. Equalizer APO settings are not changed.".to_owned()
+    format!("Configuration stored. This diagnostic build preserves the original WASAPI microphone capture format even in Force 2-channel mode; stereo send is isolated to the Phoenix/Opus path. Mono-origin capture remains untouched. Mono-to-stereo algorithm {}: 0=Classic 7 ms delay, 1=experimental Diffuse all-pass. Reconnect voice after changing channel mode. Equalizer APO settings are not changed.", STEREO_ALGORITHM.load(Ordering::Relaxed))
 }
 
 fn register_encoder(encoder: *mut c_void, source_channels: i32, encoded_channels: i32) {
@@ -667,7 +748,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
     let phoenix_status = "{}".to_owned();
     let opus_ctl_status = opus_ctl_status_json();
     let status = format!(
-        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.8.0 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
+        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"forceStereoSetting\":{},\"pseudoStereoAlgorithm\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.8.1 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
         env!("CARGO_PKG_VERSION"),
         cfg.enabled,
         CREATE_HOOKED.load(Ordering::Relaxed),
@@ -677,6 +758,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
         STEREO_ENCODERS.load(Ordering::Relaxed),
         PSEUDO_STEREO_LAYOUT_BYPASS_CALLS.load(Ordering::Relaxed),
         cfg.force_stereo,
+        cfg.stereo_algorithm,
         DME_HOOKED.load(Ordering::Relaxed),
         dme_module,
         DME_CALLS.load(Ordering::Relaxed),
@@ -852,14 +934,17 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
         && frame_size > 0 && (frame_size as usize) <= MAX_FRAME_SAMPLES
         && stereo_layout_safe
         && ENABLE_OPUS_BOUNDARY_PSEUDO_STEREO
-        && cfg.width > 0.0
     {
         OPUS_FLOAT_DSP_STATE.with(|cell| {
             let Ok(mut state) = cell.try_borrow_mut() else {
                 return unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) };
             };
             if state.encoder != encoder as usize {
-                state.reset_for(encoder as usize);
+                state.reset_for(encoder as usize, cfg.stereo_algorithm);
+            } else if state.algorithm != cfg.stereo_algorithm {
+                // Switching synthesis modes clears both filter histories and
+                // fades the diffuse side in to avoid a stale-state transient.
+                state.reset_filter_state(cfg.stereo_algorithm);
             }
             let frames = frame_size as usize;
             let mut difference_energy = 0.0f64;
@@ -886,7 +971,7 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
             // A low threshold avoids touching real stereo while also catching
             // exactly duplicated channels and tiny numerical differences.
             let mono_like = all_samples_finite && difference_ratio < 0.002;
-            if mono_like && signal_rms > 1.0e-4 {
+            if mono_like && signal_rms > 1.0e-4 && cfg.width > 0.0 {
                 let sample_count = frames * 2;
                 if state.scratch.len() < sample_count { state.scratch.resize(sample_count, 0.0); }
                 let alpha = (-2.0 * std::f32::consts::PI * 300.0 / 48_000.0).exp();
@@ -895,17 +980,33 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
                     let left = unsafe { *pcm.add(frame * 2) };
                     let right = unsafe { *pcm.add(frame * 2 + 1) };
                     let mid = (left + right) * 0.5;
-                    let cursor = state.cursor;
-                    let delayed = state.delay[cursor];
-                    state.delay[cursor] = mid;
-                    state.cursor += 1;
-                    if state.cursor >= OPUS_PSEUDO_DELAY_FRAMES { state.cursor = 0; }
-                    let highpass = delayed - state.previous_delayed + alpha * state.highpass_state;
-                    state.previous_delayed = delayed;
-                    state.highpass_state = highpass;
-                    let side = highpass * 0.16 * width;
-                    let mut out_left = mid + side;
-                    let mut out_right = mid - side;
+
+                    let side_source = if cfg.stereo_algorithm == 1 {
+                        // Diffuse mode filters the current mid signal through
+                        // a 300 Hz one-pole high-pass then four serial all-pass
+                        // diffusers. Bass remains centered; no single fixed
+                        // Haas-delay echo is introduced.
+                        let diffuse = state.diffuse_side_sample(mid, alpha);
+                        let fade = if state.diffuse_fade_remaining > 0 {
+                            let remaining = state.diffuse_fade_remaining;
+                            state.diffuse_fade_remaining -= 1;
+                            1.0 - remaining as f32 / DIFFUSE_MODE_FADE_SAMPLES as f32
+                        } else { 1.0 };
+                        diffuse * fade
+                    } else {
+                        // Compatibility mode: existing 7 ms delayed/high-passed side.
+                        let cursor = state.cursor;
+                        let delayed = state.delay[cursor];
+                        state.delay[cursor] = mid;
+                        state.cursor += 1;
+                        if state.cursor >= OPUS_PSEUDO_DELAY_FRAMES { state.cursor = 0; }
+                        let highpass = delayed - state.previous_delayed + alpha * state.highpass_state;
+                        state.previous_delayed = delayed;
+                        state.highpass_state = highpass;
+                        highpass
+                    };
+
+                    let (mut out_left, mut out_right) = pseudo_stereo_pair(mid, side_source, width);
                     if cfg.limiter {
                         let peak = out_left.abs().max(out_right.abs());
                         if peak > 0.98 {
@@ -923,6 +1024,33 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
                 used_pseudo_stereo = true;
                 unsafe { original(encoder, encoder_pcm, frame_size, data, max_data_bytes) }
             } else {
+                // Keep diffuse filter history synchronized during quiet or
+                // already-stereo frames, but always pass those PCM frames to
+                // Opus byte-for-byte unchanged. Reset after non-finite input
+                // so bad samples cannot poison recursive all-pass state.
+                if all_samples_finite {
+                    let alpha = (-2.0 * std::f32::consts::PI * 300.0 / 48_000.0).exp();
+                    for frame in 0..frames {
+                        let left = unsafe { *pcm.add(frame * 2) };
+                        let right = unsafe { *pcm.add(frame * 2 + 1) };
+                        let mid = (left + right) * 0.5;
+                        if cfg.stereo_algorithm == 1 {
+                            let _ = state.diffuse_side_sample(mid, alpha);
+                        } else {
+                            // Keep the Classic delay/high-pass history aligned too.
+                            let cursor = state.cursor;
+                            let delayed = state.delay[cursor];
+                            state.delay[cursor] = mid;
+                            state.cursor += 1;
+                            if state.cursor >= OPUS_PSEUDO_DELAY_FRAMES { state.cursor = 0; }
+                            let highpass = delayed - state.previous_delayed + alpha * state.highpass_state;
+                            state.previous_delayed = delayed;
+                            state.highpass_state = highpass;
+                        }
+                    }
+                } else {
+                    state.reset_filter_state(cfg.stereo_algorithm);
+                }
                 unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) }
             }
         })
@@ -974,7 +1102,7 @@ mod tests {
     #[test]
     fn center_balance_is_unchanged_at_unity() {
         let mut pcm = [0.25, -0.25, 0.5, -0.5];
-        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true };
+        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true, stereo_algorithm: 0 };
         process_stereo(&mut pcm, cfg);
         assert!((pcm[0] - 0.25).abs() < 1e-6);
         assert!((pcm[1] + 0.25).abs() < 1e-6);
@@ -985,7 +1113,7 @@ mod tests {
     #[test]
     fn width_zero_collapses_side_to_mono() {
         let mut pcm = [1.0, -1.0];
-        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 0.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true };
+        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 0.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true, stereo_algorithm: 0 };
         process_stereo(&mut pcm, cfg);
         assert!((pcm[0] - 0.0).abs() < 1e-6);
         assert!((pcm[1] - 0.0).abs() < 1e-6);
@@ -994,7 +1122,7 @@ mod tests {
     #[test]
     fn limiter_bounds_hot_samples() {
         let mut pcm = [5.0, -5.0];
-        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: true, bitrate: 256000, complexity: 10, music: true };
+        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: true, bitrate: 256000, complexity: 10, music: true, stereo_algorithm: 0 };
         process_stereo(&mut pcm, cfg);
         assert!(pcm[0].abs() < 1.0);
         assert!(pcm[1].abs() < 1.0);
@@ -1067,6 +1195,41 @@ mod tests {
         assert_eq!(phoenix::payload_size_bucket(128), 3);
         assert_eq!(phoenix::payload_size_bucket(255), 3);
         assert_eq!(phoenix::payload_size_bucket(256), 4);
+    }
+
+    #[test]
+    fn allpass_diffuser_preserves_impulse_energy() {
+        let mut diffuser = AllpassDiffuser::new();
+        let mut energy = 0.0f64;
+        for index in 0..20_000 {
+            let input = if index == 0 { 1.0 } else { 0.0 };
+            let output = diffuser.process(input);
+            energy += (output as f64) * (output as f64);
+            assert!(output.is_finite());
+        }
+        assert!((energy - 1.0).abs() < 1.0e-4, "all-pass cascade energy = {energy}");
+    }
+
+    #[test]
+    fn pseudo_stereo_pair_is_exactly_mono_compatible_before_limiting() {
+        for (mid, side, width) in [(0.0, 0.5, 1.0), (0.37, -0.21, 1.0), (-0.8, 0.4, 2.0)] {
+            let (left, right) = pseudo_stereo_pair(mid, side, width);
+            let downmix = (left + right) * 0.5;
+            assert!((downmix - mid).abs() < 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn stereo_algorithm_parser_defaults_to_classic_and_clamps() {
+        assert_eq!(parse_i32(None, 0).clamp(0, 1), 0);
+        let classic = "0";
+        let diffuse = "1";
+        let invalid = "not-an-algorithm";
+        let too_high = "2";
+        assert_eq!(parse_i32(Some(&classic), 0).clamp(0, 1), 0);
+        assert_eq!(parse_i32(Some(&diffuse), 0).clamp(0, 1), 1);
+        assert_eq!(parse_i32(Some(&invalid), 0).clamp(0, 1), 0);
+        assert_eq!(parse_i32(Some(&too_high), 0).clamp(0, 1), 1);
     }
 
 }

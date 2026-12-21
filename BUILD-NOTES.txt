@@ -1,14 +1,14 @@
-StereoStage 0.8.0 — Opus input and payload profiling
-===================================================
+StereoStage 0.8.1 — optional diffuse all-pass stereo
+====================================================
 
 Status
 ------
-The 0.8.0 branch stacks on the 0.7.9 Windows runtime-smoke-checked baseline. The
-0.8.0 source adds diagnostic-only input RMS and packet-size profiles and has not
-yet been built or runtime-tested on Windows. The maintainer's 0.7.9 status log
-confirmed active Phoenix/Opus hooks and successful Opus CTL readbacks; it did not
-include Cargo test output. Version 0.7.6 remains the last version with documented
-receiver-side WAV validation.
+The 0.8.1 branch stacks on 0.8.0 profiling and adds an optional Diffuse all-pass
+side generator. The 0.8.1 source has not yet been built or runtime-tested on Windows.
+Classic 7 ms delay remains the default and is unchanged. The maintainer's 0.7.9
+status log confirmed active Phoenix/Opus hooks and successful Opus CTL readbacks;
+it did not include Cargo test output. Version 0.7.6 remains the last version with
+documented receiver-side WAV validation.
 
 0.7.9 runtime smoke check (Windows)
 ------------------------------------
@@ -28,6 +28,32 @@ receiver-side WAV validation.
   average local payload rate of 27,542 bit/s. Last reported packet: 156 bytes.
 - This log confirms build/load and runtime smoke validation, but it does not
   include Cargo test output or a new receiver-side WAV recording.
+
+Stereo design research
+----------------------
+- Fink, Kraft and Zölzer, DAFx-15, “Downmix-Compatible Conversion from Mono to
+  Stereo in Time- and Frequency-Domain”: the design explicitly constrains the
+  L/R sum to a delayed original mono signal; its time-domain implementation uses
+  a single FIR path and a complementary delayed path.
+- Uhle and Gampp, AES Convention 140, “Mono-to-Stereo Upmixing”: the abstract
+  describes decorrelating background content with nested all-pass filters while
+  retaining dominant foreground content near the center.
+- 0.8.1 implements a lightweight, opt-in all-pass side-path experiment inspired
+  by the nested all-pass approach. It is not a reproduction of either paper's
+  complete algorithm or perceptual center-focusing system.
+
+0.8.1 changes:
+- Add an optional four-stage Schroeder all-pass diffuser for the mono-like side
+  signal, with 149/211/263/293-sample delay sections and stable |g|=0.65.
+- Keep the existing Classic 7 ms delayed/high-passed side algorithm as the default.
+- Both modes use the same mono-like/signal gate, 300 Hz high-pass, 0.16 base side
+  coefficient, width control, linked limiter and final mid +/- side reconstruction.
+- Clear filter state on encoder or algorithm changes and fade diffuse mode in over
+  10 ms to avoid a state-reset transient.
+- Add tests for all-pass impulse-energy preservation, mono fold-down reconstruction
+  before limiting, and algorithm parsing; expected Rust suite total is fifteen.
+- This is an opt-in algorithm experiment; no claim is made that it sounds better
+  without receiver-side comparison.
 
 0.8.0 changes:
 - Add five input RMS buckets from the float samples at the Opus encode boundary.
@@ -122,7 +148,7 @@ Architecture
 ------------
 1. The Sunbird plugin exposes settings, native status, and a session-statistics
    reset action.
-2. The diagnostic 0.8.0 build preserves Phoenix's original WASAPI capture
+2. The diagnostic 0.8.1 build preserves Phoenix's original WASAPI capture
    format. The experimental mono-to-stereo Initialize substitution remains
    disabled because it caused pitch and distortion in the tested microphone path.
 3. The WASAPI GetBuffer hook copies validated stereo PCM16 packets into a
@@ -194,7 +220,7 @@ For a fresh test window:
 7. Record on a separate receiving client and analyze the actual WAV.
 
 Key telemetry:
-- initializeStereoRewriteApplied: always expected to remain zero in diagnostic 0.8.0; the WASAPI format rewrite is disabled.
+- initializeStereoRewriteApplied: always expected to remain zero in diagnostic 0.8.1; the WASAPI format rewrite is disabled.
 - captureSilentPackets: target WASAPI packets marked silent.
 - captureDiscontinuityPackets: target WASAPI packets flagged as discontinuous.
 - captureTimestampErrorPackets: target WASAPI packets with uncertain timestamps.
