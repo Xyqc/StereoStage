@@ -56,7 +56,7 @@ const settings = phoenix.settings.define({
   complexity: {
     type: "number",
     title: "Opus complexity",
-    description: "Applied to detected 48 kHz Phoenix Opus voice encoders after the structural hook set validates and installs. Check phoenix.ready in native status before treating these controls as active.",
+    description: "Applied when a new 48 kHz Phoenix Opus voice encoder is initialized. Reconnect after changing these settings. The root opusCtl status reports SET failures and actual values read back from the last initialized encoder.",
     min: 1,
     max: 10,
     step: 1,
@@ -120,7 +120,7 @@ const settings = phoenix.settings.define({
   },
   showStatus: {
     type: "notice",
-    title: "Status is written to the Sunbird Console. Check phoenix.ready and the Phoenix/WASAPI hooks first. The root opusCtl object reports checked encoder controls: setCalls should rise by 7 per initialized encoder, getCalls by 8, and failure counts should remain zero. lastGetSuccessMask 255 means all eight readbacks succeeded, and lastReadbackMatchMask 127 means all seven requested values match their Opus readbacks; lastSetFailureMask and lastGetFailureMask identify rejected requests by bit position (SET: bitrate, complexity, VBR, DTX, bandwidth, signal, force channels; GET: application, bitrate, complexity, VBR, DTX, bandwidth, signal, force channels). lastReadback contains values returned by Opus for the last initialized encoder. WASAPI status also reports silent, discontinuity and timestamp-error packet flags. Use Reset session statistics before reconnecting for a fresh measurement window. Stereo TOC is local encoder evidence, not remote delivery confirmation.",
+    title: "Status is written to the Sunbird Console. Check phoenix.ready and the Phoenix/WASAPI hooks first. The root opusCtl object reports checked encoder controls: setCalls should rise by 7 per initialized encoder, getCalls by 8, and failure counts should remain zero. lastGetSuccessMask 255 means all eight readbacks succeeded, and lastReadbackMatchMask 127 means all seven requested values match their Opus readbacks; lastSetFailureMask and lastGetFailureMask identify rejected requests by bit position (SET: bitrate, complexity, VBR, DTX, bandwidth, signal, force channels; GET: application, bitrate, complexity, VBR, DTX, bandwidth, signal, force channels). lastReadback contains values returned by Opus for the last initialized encoder: bitrate is in bits/s, application 2048 is VOIP and 2049 is AUDIO, bandwidth 1105 is FULLBAND, signal 3001 is VOICE and 3002 is MUSIC, and forceChannels is 1 for mono or 2 for stereo. WASAPI status also reports silent, discontinuity and timestamp-error packet flags. Use Reset session statistics before reconnecting for a fresh measurement window. Stereo TOC is local encoder evidence, not remote delivery confirmation.",
   },
 });
 
