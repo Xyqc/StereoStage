@@ -123,7 +123,8 @@ The 0.7.5 width sweep and the first 0.7.6 receiver recording used a separate cli
 - 100%: L/R correlation `0.9860328`; side-to-mid `-20.47 dB`; expected-side correlation `0.96182`; fitted DSP gain `0.14739` (expected `0.16`).
 - 200%: L/R correlation `0.9403785`; side-to-mid `-14.39 dB`; expected-side correlation `0.97606`; fitted DSP gain `0.30399` (expected `0.32`).
 - First 0.7.6 receiver capture at 100%: L/R correlation `0.9657328`; side-to-mid `-17.23 dB`; exact 336-sample reference correlation `0.57631`; best fit in the 300–372 sample search at 332 samples (`6.92 ms`, correlation `0.59229`); fitted gain `0.13907` (expected `0.16`). Peak was `-4.12 dBFS`; no clipped or non-finite samples were found.
-- All measurements are from separate short recordings, not a perfectly matched A/B or subjective listening test. The 0.7.6 capture contains stronger side energy than the 0.7.5 100% sample, but its measured side waveform is less closely correlated with the exact reference. The cause is not established; the DSP algorithm remains unchanged pending another controlled capture.
+- Second 0.7.6 receiver capture at 100%: L/R correlation `0.9595865`; side-to-mid `-16.65 dB`; exact 336-sample reference correlation `0.39153`; best fit at 326 samples (`6.79 ms`, correlation `0.44309`); fitted gain `0.10191`. Peak was `-3.05 dBFS`; no clipped or non-finite samples were found.
+- Both 0.7.6 recordings show consistent audible-path channel separation and safe sample peaks. Their side signals are less closely correlated with the ideal reference than the 0.7.5 100%/200% captures. The cause is not established. Keep the DSP unchanged rather than tuning it against dissimilar short recordings.
 
 ## Important limitations and recovery
 
