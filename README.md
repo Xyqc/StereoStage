@@ -4,7 +4,7 @@ StereoStage is an experimental Windows x64 Sunbird plugin for Discord Phoenix. I
 
 StereoStage is **not** a way to recover independent left/right microphone information from a mono microphone. Pseudo-stereo creates controlled left/right differences from a mono source; it is not true stereo capture or spatial microphone recording.
 
-> **Status:** Experimental. Version 0.7.9 has now been built and loaded successfully on the maintainer's Windows host. Its runtime log confirms active Phoenix/Opus hooks, stereo TOC packets, successful Opus control readbacks and the new local payload-rate metric. The ten-test Rust suite result was not included in the submitted log, and 0.7.6 remains the last version with documented receiver-side WAV validation. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update. Do not treat this as a stable or officially supported Discord feature.
+> **Status:** Experimental. Version 0.7.9 has been built and loaded successfully on Windows, with working Phoenix/Opus hooks, stereo TOC packets and Opus control readbacks. The 0.8.0 development branch adds diagnostic-only input-level and payload-size profiling; it has not yet been built or runtime-tested. The ten-test 0.7.9 Rust suite result was not included in the submitted log, and 0.7.6 remains the last version with documented receiver-side WAV validation. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update. Do not treat this as a stable or officially supported Discord feature.
 
 ## Current architecture
 
@@ -121,6 +121,20 @@ The top-level `opusCtl` object reports the most recently initialized 48 kHz voic
 
 These are encoder configuration readbacks, not a measure of the bitrate that every network packet actually uses. Reset session statistics clears the counters and last-encoder diagnostic snapshot.
 
+### Opus input and packet profile
+
+The 0.8.0 Phoenix status adds:
+
+- `opusPayloadPackets`, average/minimum/maximum packet bytes, and five packet-size bands: 3–31, 32–63, 64–127, 128–255, and 256+ bytes. No-transmit returns (two bytes or fewer) are counted separately and excluded from these bands.
+- Five per-frame input RMS bands: below -80 dBFS, -80 to -60 dBFS, -60 to -40 dBFS, -40 to -20 dBFS, and at/above -20 dBFS. These are measured from the float samples presented at the encode boundary.
+- `opusInputFramesAlreadyStereo`: non-pseudo frames whose L/R difference ratio is at least 0.002.
+- `opusInputFramesMonoLikeQuiet`: non-pseudo stereo-layout frames with a mono-like L/R ratio and RMS at/below 1e-4 (the pseudo-stereo signal gate).
+- `opusInputFramesMonoLikeUnwidened`: non-pseudo mono-like frames above the signal gate. This can help identify an inactive or bypassed DSP path.
+- `opusInputFramesNonfinite`: frames for which the input scan encountered non-finite samples.
+- `opusEncoderNewAlreadyStereoCalls`: Phoenix constructor calls where the input mode was already stereo and the plugin therefore did not need to override it.
+
+RMS bands and packet-size bands are session counters, not per-channel audio quality scores. The already-stereo/mono-like classifications use the existing 0.002 L/R-difference threshold and 1e-4 RMS gate.
+
 ### Local Opus payload rate
 
 - `opusEncodedPayloadBytes`: sum of returned payload byte lengths greater than two bytes; Opus identifies returns of two bytes or fewer as frames that do not need transmission.
@@ -202,7 +216,7 @@ Do not publish personal device identifiers, endpoint GUIDs, local usernames, pri
 
 ## Compatibility and versioning
 
-The source version is `0.7.9`. This revision carries forward the 0.7.7 encoder-layout safety guard and 0.7.8 Opus CTL verification. It adds local encoded-payload byte/sample aggregation and an average Opus payload-rate estimate. It does not change the 100% width default, pseudo-stereo DSP, or encoder settings. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
+The source version is `0.8.0`. This revision carries forward the 0.7.7 encoder-layout safety guard, 0.7.8 Opus CTL verification, and 0.7.9 payload-rate metric. It adds input RMS bands, mono-like/real-stereo input classifications, payload packet-size distribution, and explicit telemetry for Phoenix constructors that already receive stereo mode. It does not change the 100% width default, pseudo-stereo DSP, or encoder settings. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
 
 ## License
 
