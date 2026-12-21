@@ -1,5 +1,5 @@
 // @description StereoStage experimental WASAPI capture, Phoenix Opus send-path and stereo telemetry adapter for Discord Phoenix through Sunbird.
-// @version 0.7.3
+// @version 0.7.4
 // @author Custom project build
 // @warning Experimental: opt-in force-stereo mode substitutes a guarded shared-mode capture Initialize format only after the same client confirms exact support. Native-code approval is required.
 // @platform windows-x86_64
@@ -163,7 +163,7 @@ async function ensureNative() {
     throw new Error("The native DLL hash has not been generated. Run scripts/Build-StereoStage.ps1 first, then install the generated dist/stereo-stage.js file.");
   }
   nativeLibraryId = await phoenix.native.load(STEREOSTAGE_NATIVE_URL, STEREOSTAGE_NATIVE_SHA256);
-  logStatus("StereoStage 0.7.3 loaded. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
+  logStatus("StereoStage 0.7.4 loaded. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
   return nativeLibraryId;
 }
 
