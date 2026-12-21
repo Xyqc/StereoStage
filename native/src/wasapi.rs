@@ -50,6 +50,8 @@ const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
 ];
 
 static API: Mutex<Option<SunbirdApi>> = Mutex::new(None);
+// Diagnostic isolation build: do not alter Phoenix's mono WASAPI capture format.
+const ENABLE_FORCE_STEREO_WASAPI_FORMAT_REWRITE: bool = false;
 static HOOK_LOCK: Mutex<()> = Mutex::new(());
 static CO_CREATE_HOOKED: AtomicBool = AtomicBool::new(false);
 static ACTIVATE_ASYNC_HOOKED: AtomicBool = AtomicBool::new(false);
@@ -482,7 +484,7 @@ pub(crate) fn status_json() -> String {
     let activation_iid = json_escape(&snapshot.last_activation_iid);
     let rewrite_reason = json_escape(&snapshot.stereo_rewrite_reason);
     format!(
-        "{{\"coCreateHook\":{},\"activateAudioInterfaceAsyncHook\":{},\"enumeratorHook\":{},\"deviceActivateHook\":{},\"audioClientInitializeHook\":{},\"audioClientMixFormatHook\":{},\"audioClientIsFormatSupportedHook\":{},\"audioClientGetServiceHook\":{},\"audioClient2SetClientPropertiesHook\":{},\"audioClient3SharedInitHook\":{},\"captureGetBufferHook\":{},\"coCreateCalls\":{},\"asyncActivateCalls\":{},\"enumeratorCalls\":{},\"deviceActivations\":{},\"captureDeviceActivations\":{},\"renderDeviceActivations\":{},\"initializeCalls\":{},\"initializeDetourCalls\":{},\"initializeHookTargets\":{},\"initializeSharedDetourCalls\":{},\"initializeSharedHookTargets\":{},\"captureGetBufferDetourCalls\":{},\"captureGetBufferHookTargets\":{},\"capturePackets\":{},\"lastCaptureFrames\":{},\"lastCaptureFlags\":{},\"endpointId\":\"{}\",\"dataFlow\":\"{}\",\"shareMode\":\"{}\",\"streamFlags\":\"0x{:08x}\",\"autoConvertPcm\":{},\"formatTag\":{},\"channels\":{},\"sampleRate\":{},\"bitsPerSample\":{},\"blockAlign\":{},\"avgBytesPerSec\":{},\"channelMask\":\"0x{:08x}\",\"clientOptions\":{},\"audioCategory\":{},\"rawProcessing\":\"{}\",\"initializeHresult\":{},\"mixChannels\":{},\"mixSampleRate\":{},\"formatQueryChannels\":{},\"formatQueryShareMode\":\"{}\",\"formatQueryHresult\":{},\"activationPath\":\"{}\",\"activationIid\":\"{}\",\"forceStereoModeEnabled\":{},\"initializeStereoRewriteAttempts\":{},\"initializeStereoRewriteApplied\":{},\"initializeStereoSupportHresult\":{},\"initializeOriginalChannels\":{},\"initializeSubmittedChannels\":{},\"capturePacketChannels\":{},\"stereoCapturePackets\":{},\"captureDspActive\":{},\"captureDspUsesCopy\":true,\"captureDspPackets\":{},\"captureDspFrames\":{},\"captureDspMonoPackets\":{},\"captureDspStereoPackets\":{},\"captureMonoPassthroughPackets\":{},\"stereoRewriteReason\":\"{}\"}}",
+        "{{\"coCreateHook\":{},\"activateAudioInterfaceAsyncHook\":{},\"enumeratorHook\":{},\"deviceActivateHook\":{},\"audioClientInitializeHook\":{},\"audioClientMixFormatHook\":{},\"audioClientIsFormatSupportedHook\":{},\"audioClientGetServiceHook\":{},\"audioClient2SetClientPropertiesHook\":{},\"audioClient3SharedInitHook\":{},\"captureGetBufferHook\":{},\"coCreateCalls\":{},\"asyncActivateCalls\":{},\"enumeratorCalls\":{},\"deviceActivations\":{},\"captureDeviceActivations\":{},\"renderDeviceActivations\":{},\"initializeCalls\":{},\"initializeDetourCalls\":{},\"initializeHookTargets\":{},\"initializeSharedDetourCalls\":{},\"initializeSharedHookTargets\":{},\"captureGetBufferDetourCalls\":{},\"captureGetBufferHookTargets\":{},\"capturePackets\":{},\"lastCaptureFrames\":{},\"lastCaptureFlags\":{},\"endpointId\":\"{}\",\"dataFlow\":\"{}\",\"shareMode\":\"{}\",\"streamFlags\":\"0x{:08x}\",\"autoConvertPcm\":{},\"formatTag\":{},\"channels\":{},\"sampleRate\":{},\"bitsPerSample\":{},\"blockAlign\":{},\"avgBytesPerSec\":{},\"channelMask\":\"0x{:08x}\",\"clientOptions\":{},\"audioCategory\":{},\"rawProcessing\":\"{}\",\"initializeHresult\":{},\"mixChannels\":{},\"mixSampleRate\":{},\"formatQueryChannels\":{},\"formatQueryShareMode\":\"{}\",\"formatQueryHresult\":{},\"activationPath\":\"{}\",\"activationIid\":\"{}\",\"forceStereoModeEnabled\":{},\"stereoFormatRewriteEnabled\":{},\"initializeStereoRewriteAttempts\":{},\"initializeStereoRewriteApplied\":{},\"initializeStereoSupportHresult\":{},\"initializeOriginalChannels\":{},\"initializeSubmittedChannels\":{},\"capturePacketChannels\":{},\"stereoCapturePackets\":{},\"captureDspActive\":{},\"captureDspUsesCopy\":true,\"captureDspPackets\":{},\"captureDspFrames\":{},\"captureDspMonoPackets\":{},\"captureDspStereoPackets\":{},\"captureMonoPassthroughPackets\":{},\"stereoRewriteReason\":\"{}\"}}",
         CO_CREATE_HOOKED.load(Ordering::Relaxed),
         ACTIVATE_ASYNC_HOOKED.load(Ordering::Relaxed),
         ENUM_HOOKED.load(Ordering::Relaxed),
@@ -532,6 +534,7 @@ pub(crate) fn status_json() -> String {
         activation_path,
         activation_iid,
         FORCE_STEREO_MODE.load(Ordering::Relaxed),
+        ENABLE_FORCE_STEREO_WASAPI_FORMAT_REWRITE,
         INIT_STEREO_REWRITE_ATTEMPTS.load(Ordering::Relaxed),
         INIT_STEREO_REWRITE_APPLIED.load(Ordering::Relaxed),
         i32::from_ne_bytes(INIT_STEREO_SUPPORT_HR.load(Ordering::Relaxed).to_ne_bytes()),
@@ -882,7 +885,7 @@ unsafe extern "system" fn audio_client_initialize_detour(this: *mut c_void, shar
 
     // Keep candidate storage in this scope until Initialize returns because
     // selected_format points into this owned array.
-    let candidate_storage = if FORCE_STEREO_MODE.load(Ordering::Acquire) && target {
+    let candidate_storage = if ENABLE_FORCE_STEREO_WASAPI_FORMAT_REWRITE && FORCE_STEREO_MODE.load(Ordering::Acquire) && target {
         INIT_STEREO_REWRITE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         INIT_STEREO_ORIGINAL_CHANNELS.store(original_fmt.channels, Ordering::Relaxed);
         if !shared {
@@ -911,6 +914,9 @@ unsafe extern "system" fn audio_client_initialize_detour(this: *mut c_void, shar
             None
         }
     } else {
+        if FORCE_STEREO_MODE.load(Ordering::Acquire) && target && !ENABLE_FORCE_STEREO_WASAPI_FORMAT_REWRITE {
+            rewrite_reason = "diagnostic isolation: preserving Phoenix's original mono WASAPI capture format; stereo send is tested only at the Phoenix/Opus boundary".to_owned();
+        }
         None
     };
     let selected_format = candidate_storage
