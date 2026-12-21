@@ -455,6 +455,9 @@ fn register_encoder(encoder: *mut c_void, source_channels: i32, encoded_channels
         let slot = &ENCODERS[(start + offset) % ENCODER_SLOTS];
         let current = slot.encoder.load(Ordering::Acquire);
         if current == 0 || current == encoder as usize {
+            // Temporarily clear the published pointer while replacing metadata.
+            // A concurrent encode lookup will fail closed for this one frame.
+            slot.encoder.store(0, Ordering::Release);
             slot.channel_info.store((source_channels as usize & 0xff) | ((encoded_channels as usize & 0xff) << 8), Ordering::Relaxed);
             slot.generation.store(generation, Ordering::Relaxed);
             slot.encoder.store(encoder as usize, Ordering::Release);
@@ -462,6 +465,7 @@ fn register_encoder(encoder: *mut c_void, source_channels: i32, encoded_channels
         }
     }
     let slot = &ENCODERS[start];
+    slot.encoder.store(0, Ordering::Release);
     slot.channel_info.store((source_channels as usize & 0xff) | ((encoded_channels as usize & 0xff) << 8), Ordering::Relaxed);
     slot.generation.store(generation, Ordering::Relaxed);
     slot.encoder.store(encoder as usize, Ordering::Release);
@@ -471,9 +475,13 @@ fn encoder_metadata(encoder: *mut c_void) -> Option<(usize, usize, u64)> {
     let key = encoder as usize;
     for slot in &ENCODERS {
         if slot.encoder.load(Ordering::Acquire) == key {
+            let generation_before = slot.generation.load(Ordering::Relaxed);
             let info = slot.channel_info.load(Ordering::Relaxed);
-            let generation = slot.generation.load(Ordering::Relaxed);
-            return Some((info & 0xff, (info >> 8) & 0xff, generation));
+            let generation_after = slot.generation.load(Ordering::Relaxed);
+            let encoder_after = slot.encoder.load(Ordering::Acquire);
+            if generation_before == generation_after && encoder_after == key {
+                return Some((info & 0xff, (info >> 8) & 0xff, generation_after));
+            }
         }
     }
     None
