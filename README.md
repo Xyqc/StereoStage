@@ -99,6 +99,9 @@ For a mono microphone, a conservative voice starting point from the current rece
 - `initializeSubmittedChannels`: remains the original Phoenix-requested channel count in 0.7.6.
 - `capturePacketChannels`: reports the actual capture packet channel count; mono-origin capture remains mono in 0.7.6.
 - `capturePackets` / `stereoCapturePackets`: observed capture activity.
+- `captureSilentPackets`: target capture packets marked silent by WASAPI.
+- `captureDiscontinuityPackets`: target capture packets flagged as discontinuous (Windows reports a packet not correlated with the previous device position).
+- `captureTimestampErrorPackets`: target capture packets with uncertain device-position timestamps.
 - `captureDspActive`, `captureDspPackets`, `captureDspFrames`: indicate that validated capture copies were actually processed.
 - `captureDspMonoPackets` and `captureDspStereoPackets`: classify the original source-channel context, not whether the resulting samples are identical.
 - `stereoRewriteReason`: explains why the format candidate was or was not used.
