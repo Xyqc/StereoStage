@@ -3,25 +3,36 @@ StereoStage 0.7.6 — receiver-verified width defaults
 
 Status
 ------
-The 0.7.5 diagnostic build was built and tested by the project maintainer
-on Windows x64 against Discord Phoenix 2.0.101989. The 0.7.6 source update
-has not yet been rebuilt; run the Windows build script before installing it.
+The 0.7.6 source was built successfully by the project maintainer on Windows
+x64 against Discord Phoenix 2.0.101989. Four Rust unit tests passed, the release
+DLL was cached and SHA-256 verified, and runtime telemetry confirmed the
+Phoenix/Opus hooks were ready with the original mono WASAPI capture format.
 
-Latest 0.7.5 receiver-side width sweep (separate short recordings):
+0.7.5 receiver-side width sweep (separate short recordings):
 - 25%: L/R correlation ~0.999996; side-to-mid ~-57.42 dB; correlation with the
   expected 7 ms / 300 Hz DSP side waveform ~0.011 (effectively dual-mono).
 - 100%: L/R correlation ~0.986033; side-to-mid ~-20.47 dB; expected-side
   correlation ~0.962; fitted DSP gain ~0.147 (expected 0.16).
 - 200%: L/R correlation ~0.940379; side-to-mid ~-14.39 dB; expected-side
   correlation ~0.976; fitted DSP gain ~0.304 (expected 0.32).
-- No clipping or non-finite samples were found. These are separate recordings,
-  not a matched A/B or subjective quality test. The 100% result is selected as
-  the default because it provides measurable separation without the stronger
-  side level of 200%; the 25% result remains unexplained.
+- No clipping or non-finite samples were found in the 0.7.5 sweep. The 100%
+  default was selected because it provides measurable separation without the
+  stronger side level of 200%; the 25% result remains unexplained.
 
-The 0.7.6 source changes the width default and keeps the diagnostic WASAPI
-format-preservation path. Rebuild and re-test on the Windows host before treating
-this source revision as a release.
+First 0.7.6 receiver-side recording at 100% (separate capture):
+- L/R correlation ~0.965733; side-to-mid ~-17.23 dB; exact 336-sample reference
+  correlation ~0.57631; best fit at 332 samples (6.92 ms), correlation ~0.59229
+  and fitted gain ~0.139 (expected 0.16).
+- Peak ~-4.12 dBFS; no clipped or non-finite samples.
+- This confirms useful received channel separation, but the side waveform is
+  less closely correlated with the ideal reference than in the 0.7.5 captures.
+  The reason is not established; this one separate recording is not sufficient
+  evidence to change the DSP algorithm.
+
+The 0.7.6 source sets the width default to 100% and keeps the diagnostic WASAPI
+format-preservation path. Its first receiver-side recording confirms useful
+separation without clipping; one further controlled capture is recommended to
+investigate the weaker reference-waveform correlation before release.
 
 Architecture
 ------------
