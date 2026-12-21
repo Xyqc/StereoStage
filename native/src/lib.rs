@@ -999,6 +999,7 @@ mod tests {
         assert!(pcm[0].abs() < 1.0);
         assert!(pcm[1].abs() < 1.0);
     }
+
     #[test]
     fn opus_get_request_ids_match_libopus_encoder_ctls() {
         assert_eq!(
