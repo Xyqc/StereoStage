@@ -1,5 +1,5 @@
 // @description StereoStage experimental WASAPI capture, Phoenix Opus send-path and stereo telemetry adapter for Discord Phoenix through Sunbird.
-// @version 0.7.5
+// @version 0.7.6
 // @author Custom project build
 // @warning Experimental: opt-in force-stereo mode preserves the original WASAPI microphone capture format in this diagnostic build. Native-code approval is required.
 // @platform windows-x86_64
@@ -35,7 +35,7 @@ const settings = phoenix.settings.define({
   outputMode: {
     type: "select",
     title: "Output channel mode",
-    description: "Diagnostic build 0.7.5 deliberately preserves the original WASAPI microphone capture format. Force 2-channel mode tests only the signature-validated Phoenix stereo-send selection and Opus encoder configuration; it does not rewrite the capture format. The native status then reports actual encoder channel arguments, successful Opus packet TOC stereo bits, and whether the encoded PCM has different left/right samples. This is still pseudo-stereo when the microphone endpoint mix is mono. Rejoin voice after switching.",
+    description: "Diagnostic build 0.7.6 deliberately preserves the original WASAPI microphone capture format. Force 2-channel mode tests only the signature-validated Phoenix stereo-send selection and Opus encoder configuration; it does not rewrite the capture format. The native status then reports actual encoder channel arguments, successful Opus packet TOC stereo bits, and whether the encoded PCM has different left/right samples. This is still pseudo-stereo when the microphone endpoint mix is mono. Rejoin voice after switching.",
     options: [
       { value: "preserve", label: "Preserve source channels" },
       { value: "force-stereo", label: "Force 2-channel Opus + encoder-boundary pseudo-stereo" },
@@ -87,7 +87,7 @@ const settings = phoenix.settings.define({
     min: 0,
     max: 200,
     step: 5,
-    default: 25,
+    default: 100,
     onChange: () => requestApply(),
   },
   balance: {
@@ -163,7 +163,7 @@ async function ensureNative() {
     throw new Error("The native DLL hash has not been generated. Run scripts/Build-StereoStage.ps1 first, then install the generated dist/stereo-stage.js file.");
   }
   nativeLibraryId = await phoenix.native.load(STEREOSTAGE_NATIVE_URL, STEREOSTAGE_NATIVE_SHA256);
-  logStatus("StereoStage 0.7.5 loaded. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
+  logStatus("StereoStage 0.7.6 loaded. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
   return nativeLibraryId;
 }
 
