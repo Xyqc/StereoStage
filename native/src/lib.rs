@@ -143,6 +143,12 @@ static OPUS_CTL_LAST_GET_SUCCESS_MASK: AtomicUsize = AtomicUsize::new(0);
 static OPUS_CTL_LAST_FAILURE_CODE: AtomicI32 = AtomicI32::new(-999);
 static OPUS_CTL_LAST_FAILURE_REQUEST: AtomicI32 = AtomicI32::new(-1);
 static OPUS_CTL_LAST_ENCODER_CHANNELS: AtomicI32 = AtomicI32::new(-1);
+static OPUS_CTL_LAST_READBACK_MATCH_MASK: AtomicUsize = AtomicUsize::new(0);
+static OPUS_CTL_LAST_REQUESTED: [AtomicI32; 7] = [
+    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
+    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
+    AtomicI32::new(-1),
+];
 static OPUS_CTL_LAST_READBACK: [AtomicI32; 8] = [
     AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
     AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
@@ -384,6 +390,17 @@ unsafe fn opus_ctl_get(ctl: OpusCtl, encoder: *mut c_void, request: i32, output:
 
 fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config) {
     OPUS_CTL_APPLY_CALLS.fetch_add(1, Ordering::Relaxed);
+    let requested_channels = if encoded_channels == 2 { 2 } else { 1 };
+    OPUS_CTL_LAST_ENCODER_CHANNELS.store(encoded_channels, Ordering::Release);
+    let requested = [
+        cfg.bitrate, cfg.complexity, 1, 0, OPUS_BANDWIDTH_FULLBAND,
+        if cfg.music { OPUS_SIGNAL_MUSIC } else { 3001 },
+        requested_channels,
+    ];
+    for (index, value) in requested.iter().enumerate() {
+        OPUS_CTL_LAST_REQUESTED[index].store(*value, Ordering::Release);
+    }
+    OPUS_CTL_LAST_READBACK_MATCH_MASK.store(0, Ordering::Release);
     let address = CTL_ADDRESS.load(Ordering::Acquire);
     if address == 0 || encoder.is_null() {
         OPUS_CTL_APPLY_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -398,7 +415,6 @@ fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config)
     OPUS_CTL_LAST_GET_SUCCESS_MASK.store(0, Ordering::Release);
     OPUS_CTL_LAST_FAILURE_CODE.store(-999, Ordering::Release);
     OPUS_CTL_LAST_FAILURE_REQUEST.store(-1, Ordering::Release);
-    OPUS_CTL_LAST_ENCODER_CHANNELS.store(encoded_channels, Ordering::Release);
     for value in &OPUS_CTL_LAST_READBACK { value.store(-1, Ordering::Relaxed); }
 
     unsafe {
@@ -422,6 +438,19 @@ fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config)
         opus_ctl_get(ctl, encoder, OPUS_GET_SIGNAL_REQUEST, &OPUS_CTL_LAST_READBACK[6], 6);
         opus_ctl_get(ctl, encoder, OPUS_GET_FORCE_CHANNELS_REQUEST, &OPUS_CTL_LAST_READBACK[7], 7);
     }
+
+    // Compare each applied SET value with its corresponding successful GET.
+    // GET index zero is application; the seven requested controls start at one.
+    let get_success = OPUS_CTL_LAST_GET_SUCCESS_MASK.load(Ordering::Acquire);
+    for index in 0..7 {
+        let readback_index = index + 1;
+        if (get_success & (1usize << readback_index)) != 0
+            && OPUS_CTL_LAST_REQUESTED[index].load(Ordering::Acquire)
+                == OPUS_CTL_LAST_READBACK[readback_index].load(Ordering::Acquire)
+        {
+            OPUS_CTL_LAST_READBACK_MATCH_MASK.fetch_or(1usize << index, Ordering::AcqRel);
+        }
+    }
 }
 
 fn reset_opus_ctl_stats() {
@@ -437,13 +466,16 @@ fn reset_opus_ctl_stats() {
     OPUS_CTL_LAST_FAILURE_CODE.store(-999, Ordering::Relaxed);
     OPUS_CTL_LAST_FAILURE_REQUEST.store(-1, Ordering::Relaxed);
     OPUS_CTL_LAST_ENCODER_CHANNELS.store(-1, Ordering::Relaxed);
+    OPUS_CTL_LAST_READBACK_MATCH_MASK.store(0, Ordering::Relaxed);
+    for value in &OPUS_CTL_LAST_REQUESTED { value.store(-1, Ordering::Relaxed); }
     for value in &OPUS_CTL_LAST_READBACK { value.store(-1, Ordering::Relaxed); }
 }
 
 fn opus_ctl_status_json() -> String {
+    let requested = &OPUS_CTL_LAST_REQUESTED;
     let values = &OPUS_CTL_LAST_READBACK;
     format!(
-        "{{\"available\":{},\"applyCalls\":{},\"applySkippedNoAddress\":{},\"setCalls\":{},\"setFailures\":{},\"getCalls\":{},\"getFailures\":{},\"lastSetFailureMask\":{},\"lastGetFailureMask\":{},\"lastGetSuccessMask\":{},\"lastFailureCode\":{},\"lastFailureRequest\":{},\"lastEncoderChannels\":{},\"lastReadback\":{{\"application\":{},\"bitrate\":{},\"complexity\":{},\"vbr\":{},\"dtx\":{},\"bandwidth\":{},\"signal\":{},\"forceChannels\":{}}}}}",
+        "{{\"available\":{},\"applyCalls\":{},\"applySkippedNoAddress\":{},\"setCalls\":{},\"setFailures\":{},\"getCalls\":{},\"getFailures\":{},\"lastSetFailureMask\":{},\"lastGetFailureMask\":{},\"lastGetSuccessMask\":{},\"lastReadbackMatchMask\":{},\"lastFailureCode\":{},\"lastFailureRequest\":{},\"lastEncoderChannels\":{},\"lastRequested\":{{\"bitrate\":{},\"complexity\":{},\"vbr\":{},\"dtx\":{},\"bandwidth\":{},\"signal\":{},\"forceChannels\":{}}},\"lastReadback\":{{\"application\":{},\"bitrate\":{},\"complexity\":{},\"vbr\":{},\"dtx\":{},\"bandwidth\":{},\"signal\":{},\"forceChannels\":{}}}}}",
         CTL_ADDRESS.load(Ordering::Acquire) != 0,
         OPUS_CTL_APPLY_CALLS.load(Ordering::Relaxed),
         OPUS_CTL_APPLY_SKIPPED.load(Ordering::Relaxed),
@@ -454,9 +486,14 @@ fn opus_ctl_status_json() -> String {
         OPUS_CTL_LAST_SET_FAILURE_MASK.load(Ordering::Acquire),
         OPUS_CTL_LAST_GET_FAILURE_MASK.load(Ordering::Acquire),
         OPUS_CTL_LAST_GET_SUCCESS_MASK.load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK_MATCH_MASK.load(Ordering::Acquire),
         OPUS_CTL_LAST_FAILURE_CODE.load(Ordering::Acquire),
         OPUS_CTL_LAST_FAILURE_REQUEST.load(Ordering::Acquire),
         OPUS_CTL_LAST_ENCODER_CHANNELS.load(Ordering::Acquire),
+        requested[0].load(Ordering::Acquire), requested[1].load(Ordering::Acquire),
+        requested[2].load(Ordering::Acquire), requested[3].load(Ordering::Acquire),
+        requested[4].load(Ordering::Acquire), requested[5].load(Ordering::Acquire),
+        requested[6].load(Ordering::Acquire),
         values[0].load(Ordering::Acquire), values[1].load(Ordering::Acquire),
         values[2].load(Ordering::Acquire), values[3].load(Ordering::Acquire),
         values[4].load(Ordering::Acquire), values[5].load(Ordering::Acquire),
