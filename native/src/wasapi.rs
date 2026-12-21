@@ -1,14 +1,12 @@
 //! WASAPI observer and opt-in Initialize-format adapter for StereoStage.
 //!
-//! Preserve mode is read-only. Force-stereo mode targets only the user's
-//! configured capture endpoint, only for shared/non-RAW/AutoConvertPCM streams,
-//! and only when the same IAudioClient reports S_OK for a guarded 48 kHz
-//! WAVEFORMATEXTENSIBLE stereo PCM16 candidate. The actual GetMixFormat result,
-//! stream flags, endpoint configuration, and Windows APO registrations remain
-//! unchanged. Windows performs the channel matrixing between the two-channel
-//! client stream and the mono endpoint mix format. The optional PCM processor
-//! gives Phoenix a thread-local owned copy of validated capture packets; it
-//! never writes into the borrowed endpoint buffer.
+//! Diagnostic 0.7.7 preserves Phoenix's original WASAPI capture format in
+//! both channel modes. The experimental mono-to-stereo Initialize substitution
+//! is compile-time disabled; the older guarded candidate path remains in the
+//! source for reference only. The capture hook observes packet flags and keeps
+//! mono-origin samples untouched. For supported stereo-origin PCM16 clients,
+//! optional processing uses a thread-local owned copy and never writes into
+//! the borrowed endpoint buffer.
 
 #![cfg(windows)]
 
