@@ -4,7 +4,7 @@ StereoStage is an experimental Windows x64 Sunbird plugin for Discord Phoenix. I
 
 StereoStage is **not** a way to recover independent left/right microphone information from a mono microphone. Pseudo-stereo creates controlled left/right differences from a mono source; it is not true stereo capture or spatial microphone recording.
 
-> **Status:** Experimental. Version 0.7.7 has been built on Windows x64 and its Phoenix/Opus runtime telemetry was confirmed by the maintainer; 0.7.6 remains the last version with documented receiver-side WAV validation. The 0.7.8 and 0.7.9 development branches add Opus control readbacks and local payload-rate telemetry, but both still require Windows builds and runtime checks. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update. Do not treat this as a stable or officially supported Discord feature.
+> **Status:** Experimental. Version 0.7.9 has now been built and loaded successfully on the maintainer's Windows host. Its runtime log confirms active Phoenix/Opus hooks, stereo TOC packets, successful Opus control readbacks and the new local payload-rate metric. The ten-test Rust suite result was not included in the submitted log, and 0.7.6 remains the last version with documented receiver-side WAV validation. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update. Do not treat this as a stable or officially supported Discord feature.
 
 ## Current architecture
 
@@ -144,6 +144,35 @@ This is a local encoder-output estimate, not the bitrate seen by a remote receiv
 - `lastInputLrDifferenceRatio`: left/right difference ratio for the most recently observed encode call; it is not a session average and can be zero on a quiet or identical final frame.
 
 Stereo encoder creation and a stereo TOC are local encoder evidence. A receiver-side recording is needed to verify that channel differences survive the voice path and playback. A WAV file being labelled stereo does not, by itself, establish meaningful stereo separation.
+
+### 0.7.9 host runtime check
+
+A maintainer-provided 0.7.9 native status log confirms the new binary loaded and the
+following runtime path was active:
+
+- Native version 0.7.9; Phoenix readiness and the WASAPI, encoder-create and
+  float-encode hooks all reported ready.
+- WASAPI remained mono PCM16 at 48 kHz. All 2,697 capture packets passed through
+  the original mono path; format rewrite remained disabled. One capture packet
+  carried the discontinuity flag; none were silent or timestamp-error flagged.
+- Two 48 kHz stereo Opus encoders were observed. Phoenix already passed stereo
+  channel mode to the high-level constructor (`opusEncoderNewStereoRequests: 0`),
+  while the codec-selection hook made two stereo-send writes.
+- All 1,348 returned Opus packets had a stereo TOC. The pseudo-stereo stage
+  processed 264 packets (about 19.6%); no negative encode returns were observed.
+- Opus configuration diagnostics recorded 14 successful SET calls and 16
+  successful GET calls, with zero failures. All eight GETs succeeded
+  (`lastGetSuccessMask: 255`) and all seven requested settings matched
+  (`lastReadbackMatchMask: 127`).
+- The local encoder returned 92,817 payload bytes over 1,294,080 samples per
+  channel, corresponding to about 26.96 seconds at 48 kHz and an average local
+  payload rate of 27,542 bit/s. The last reported packet was 156 bytes. This is
+  Opus output before transport overhead, not Discord network bitrate.
+
+The log demonstrates successful compile/load and runtime smoke validation for
+0.7.9. It does not include the Rust unit-test output or a new receiver-side WAV.
+Keep the DSP unchanged until a receiver recording is compared with the 0.7.6
+baseline under a controlled test.
 
 ## Validation notes
 
