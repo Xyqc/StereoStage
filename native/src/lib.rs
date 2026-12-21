@@ -106,7 +106,7 @@ static FORCE_STEREO: AtomicBool = AtomicBool::new(false);
 static LIMITER: AtomicBool = AtomicBool::new(true);
 static MUSIC_SIGNAL: AtomicBool = AtomicBool::new(true);
 static GAIN_DB_BITS: AtomicUsize = AtomicUsize::new(0f32.to_bits() as usize);
-static WIDTH_BITS: AtomicUsize = AtomicUsize::new(0.25f32.to_bits() as usize);
+static WIDTH_BITS: AtomicUsize = AtomicUsize::new(1.0f32.to_bits() as usize);
 static BALANCE_BITS: AtomicUsize = AtomicUsize::new(0f32.to_bits() as usize);
 static BITRATE: AtomicI32 = AtomicI32::new(256_000);
 static COMPLEXITY: AtomicI32 = AtomicI32::new(10);
@@ -234,6 +234,10 @@ fn parse_i32(value: Option<&&str>, fallback: i32) -> i32 {
     value.and_then(|v| v.parse::<i32>().ok()).unwrap_or(fallback)
 }
 
+fn parse_width_percent(value: Option<&&str>) -> f32 {
+    (parse_f32(value, 100.0).clamp(0.0, 200.0) / 100.0)
+}
+
 fn update_config(raw: &str) -> String {
     let fields: Vec<&str> = raw.split('|').collect();
     if fields.len() < 9 {
@@ -242,7 +246,7 @@ fn update_config(raw: &str) -> String {
     ENABLED.store(parse_bool(fields[0]), Ordering::Relaxed);
     FORCE_STEREO.store(parse_bool(fields[1]), Ordering::Relaxed);
     GAIN_DB_BITS.store(parse_f32(fields.get(2), 0.0).clamp(-24.0, 24.0).to_bits() as usize, Ordering::Relaxed);
-    WIDTH_BITS.store((parse_f32(fields.get(3), 25.0).clamp(0.0, 200.0) / 100.0).to_bits() as usize, Ordering::Relaxed);
+    WIDTH_BITS.store(parse_width_percent(fields.get(3)).to_bits() as usize, Ordering::Relaxed);
     BALANCE_BITS.store((parse_f32(fields.get(4), 0.0).clamp(-100.0, 100.0) / 100.0).to_bits() as usize, Ordering::Relaxed);
     LIMITER.store(parse_bool(fields[5]), Ordering::Relaxed);
     BITRATE.store(parse_i32(fields.get(6), 256_000).clamp(16_000, 512_000), Ordering::Relaxed);
@@ -475,7 +479,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
     #[cfg(not(windows))]
     let phoenix_status = "{}".to_owned();
     let status = format!(
-        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.7.5 preserves the original WASAPI capture format. Force 2-channel mode tests only the version-checked Phoenix stereo-send selection and Opus send-path hooks. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{}}}",
+        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.7.6 preserves the original WASAPI capture format. Force 2-channel mode tests only the version-checked Phoenix stereo-send selection and Opus send-path hooks. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{}}}",
         env!("CARGO_PKG_VERSION"),
         cfg.enabled,
         CREATE_HOOKED.load(Ordering::Relaxed),
@@ -730,6 +734,17 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn width_percent_defaults_to_100_and_normalizes() {
+        assert!((parse_width_percent(None) - 1.0).abs() < 1e-6);
+        let width_25 = "25";
+        let width_100 = "100";
+        let width_200 = "200";
+        assert!((parse_width_percent(Some(&width_25)) - 0.25).abs() < 1e-6);
+        assert!((parse_width_percent(Some(&width_100)) - 1.0).abs() < 1e-6);
+        assert!((parse_width_percent(Some(&width_200)) - 2.0).abs() < 1e-6);
+    }
 
     #[test]
     fn center_balance_is_unchanged_at_unity() {
