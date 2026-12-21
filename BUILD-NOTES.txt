@@ -20,6 +20,8 @@ the last version with documented receiver-side WAV validation.
 - Preserve the existing bitrate, complexity, VBR, DTX, bandwidth, signal and
   channel-mode values; this version adds verification rather than retuning audio.
 - Reset Opus CTL counters with Reset session statistics.
+- Add two unit tests for GET request identifiers and successful readback-match masks;
+  expected Rust test-suite total is eight.
 
 0.7.7 changes:
 - The low-level opus_encoder_create detour preserves the exact channel count
