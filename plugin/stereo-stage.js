@@ -1,5 +1,5 @@
 // @description StereoStage experimental WASAPI capture, Phoenix Opus send-path and stereo telemetry adapter for Discord Phoenix through Sunbird.
-// @version 0.8.2
+// @version 0.8.3
 // @author Custom project build
 // @warning Experimental: opt-in force-stereo mode preserves the original WASAPI microphone capture format in this diagnostic build. Native-code approval is required.
 // @platform windows-x86_64
@@ -35,7 +35,7 @@ const settings = phoenix.settings.define({
   outputMode: {
     type: "select",
     title: "Output channel mode",
-    description: "Diagnostic build 0.8.2 deliberately preserves the original WASAPI microphone capture format. Force 2-channel mode requests stereo at Phoenix's higher-level encoder wrapper and leaves the original WASAPI capture format unchanged. The low-level Opus create hook preserves its caller's mono/stereo channel count to avoid mismatching the PCM layout. The native status then reports actual encoder channel arguments, successful Opus packet TOC stereo bits, and whether the encoded PCM has different left/right samples. This is still pseudo-stereo when the microphone endpoint mix is mono. Rejoin voice after switching.",
+    description: "Diagnostic build 0.8.3 deliberately preserves the original WASAPI microphone capture format. Force 2-channel mode requests stereo at Phoenix's higher-level encoder wrapper and leaves the original WASAPI capture format unchanged. The low-level Opus create hook preserves its caller's mono/stereo channel count to avoid mismatching the PCM layout. The native status then reports actual encoder channel arguments, successful Opus packet TOC stereo bits, and whether the encoded PCM has different left/right samples. This is still pseudo-stereo when the microphone endpoint mix is mono. Rejoin voice after switching.",
     options: [
       { value: "preserve", label: "Preserve source channels" },
       { value: "force-stereo", label: "Force 2-channel Opus + encoder-boundary pseudo-stereo" },
@@ -93,10 +93,11 @@ const settings = phoenix.settings.define({
   stereoAlgorithm: {
     type: "select",
     title: "Mono-to-stereo algorithm",
-    description: "Selects how the synthetic side channel is generated when the verified stereo Opus input is mono-like. Classic keeps the existing 7 ms delayed/high-passed side. Diffuse uses a four-stage all-pass diffuser to reduce the single discrete delay character. Both keep bass centered and reconstruct L/R as mid plus/minus side; diffuse mode is experimental and does not alter genuine stereo input.",
+    description: "Selects how the synthetic side channel is generated when the verified stereo Opus input is mono-like. Classic keeps the existing 7 ms delayed/high-passed side. Diffuse uses the original four-stage all-pass diffuser. Transient-guarded Diffuse uses a shorter all-pass cascade and briefly centers sharp onsets to reduce transient smearing. All modes keep bass centered and reconstruct L/R as mid plus/minus side; the two Diffuse modes are experimental and do not alter genuine stereo input.",
     options: [
       { value: "classic", label: "Classic 7 ms delay (compatible)" },
       { value: "diffuse", label: "Diffuse all-pass (experimental)" },
+      { value: "transient-diffuse", label: "Transient-guarded Diffuse (experimental)" },
     ],
     default: "classic",
     onChange: () => requestApply(),
@@ -131,7 +132,7 @@ const settings = phoenix.settings.define({
   },
   showStatus: {
     type: "notice",
-    title: "Status is written to the Sunbird Console. Check phoenix.ready and the Phoenix/WASAPI hooks first. The root opusCtl object reports checked encoder controls: setCalls should rise by 7 per initialized encoder, getCalls by 8, and failure counts should remain zero. lastGetSuccessMask 255 means all eight readbacks succeeded, and lastReadbackMatchMask 127 means all seven requested values match their Opus readbacks; lastSetFailureMask and lastGetFailureMask identify rejected requests by bit position (SET: bitrate, complexity, VBR, DTX, bandwidth, signal, force channels; GET: application, bitrate, complexity, VBR, DTX, bandwidth, signal, force channels). lastReadback contains values returned by Opus for the last initialized encoder: bitrate is in bits/s, application 2048 is VOIP and 2049 is AUDIO, bandwidth 1105 is FULLBAND, signal 3001 is VOICE and 3002 is MUSIC, and forceChannels is 1 for mono or 2 for stereo. WASAPI status also reports silent, discontinuity and timestamp-error packet flags. Use Reset session statistics before reconnecting for a fresh measurement window. opusAveragePayloadBitrateBps is the average local Opus payload rate over encoded frame duration; it excludes returns of 2 bytes or fewer because Opus says those frames need not be transmitted. It is not network/RTP bitrate. opusNoTransmitFrames counts those short returns. opusEncodeErrors counts negative encoder returns. The payload-size fields show the packet byte distribution. Input-level fields divide encoded frames into RMS bands: below -80 dBFS, -80 to -60, -60 to -40, -40 to -20, and at/above -20 dBFS. pseudoStereoAlgorithm 0 is Classic 7 ms delay and 1 is Diffuse all-pass; Classic remains the default. opusInputFramesMonoLikeQuiet counts stereo-layout frames below the pseudo-stereo signal gate; opusInputFramesAlreadyStereo counts frames that already have meaningful L/R difference; opusInputFramesMonoLikeUnwidened counts mono-like frames above the signal gate that were not modified. opusEncoderNewAlreadyStereoCalls counts constructor calls where Phoenix already supplied stereo mode, so no channel-mode override was needed. Stereo TOC is local encoder evidence, not remote delivery confirmation. The native Opus DSP state cache keeps four encoder histories per encode thread. Check opusDspStateCacheSlots=4; opusDspStateCacheHits should rise during steady encoding; opusDspStateCacheMisses counts first use or reinitialization; opusDspStateCacheEvictions should remain zero. Nonzero evictions mean more than four encoder instances are sharing one encode thread and an older history had to be recycled. opusDspAlgorithmResets counts algorithm switches; opusDspNonfiniteResets counts filter-history resets after non-finite PCM. Cache entries also carry an encoder-generation tag so a recycled Opus pointer does not inherit an old stream's history.",
+    title: "Status is written to the Sunbird Console. Check phoenix.ready and the Phoenix/WASAPI hooks first. The root opusCtl object reports checked encoder controls: setCalls should rise by 7 per initialized encoder, getCalls by 8, and failure counts should remain zero. lastGetSuccessMask 255 means all eight readbacks succeeded, and lastReadbackMatchMask 127 means all seven requested values match their Opus readbacks; lastSetFailureMask and lastGetFailureMask identify rejected requests by bit position (SET: bitrate, complexity, VBR, DTX, bandwidth, signal, force channels; GET: application, bitrate, complexity, VBR, DTX, bandwidth, signal, force channels). lastReadback contains values returned by Opus for the last initialized encoder: bitrate is in bits/s, application 2048 is VOIP and 2049 is AUDIO, bandwidth 1105 is FULLBAND, signal 3001 is VOICE and 3002 is MUSIC, and forceChannels is 1 for mono or 2 for stereo. WASAPI status also reports silent, discontinuity and timestamp-error packet flags. Use Reset session statistics before reconnecting for a fresh measurement window. opusAveragePayloadBitrateBps is the average local Opus payload rate over encoded frame duration; it excludes returns of 2 bytes or fewer because Opus says those frames need not be transmitted. It is not network/RTP bitrate. opusNoTransmitFrames counts those short returns. opusEncodeErrors counts negative encoder returns. The payload-size fields show the packet byte distribution. Input-level fields divide encoded frames into RMS bands: below -80 dBFS, -80 to -60, -60 to -40, -40 to -20, and at/above -20 dBFS. pseudoStereoAlgorithm 0 is Classic 7 ms delay, 1 is Diffuse all-pass and 2 is transient-guarded Diffuse; Classic remains the default. transientGuardBlocks counts analysed 0.833 ms signal blocks; transientGuardDetections counts sharp energy rises; transientGuardMutedBlocks counts blocks where synthetic side was briefly centered. The guard affects only the generated side channel, not the original mid signal. opusInputFramesMonoLikeQuiet counts stereo-layout frames below the pseudo-stereo signal gate; opusInputFramesAlreadyStereo counts frames that already have meaningful L/R difference; opusInputFramesMonoLikeUnwidened counts mono-like frames above the signal gate that were not modified. opusEncoderNewAlreadyStereoCalls counts constructor calls where Phoenix already supplied stereo mode, so no channel-mode override was needed. Stereo TOC is local encoder evidence, not remote delivery confirmation. The native Opus DSP state cache keeps four encoder histories per encode thread. Check opusDspStateCacheSlots=4; opusDspStateCacheHits should rise during steady encoding; opusDspStateCacheMisses counts first use or reinitialization; opusDspStateCacheEvictions should remain zero. Nonzero evictions mean more than four encoder instances are sharing one encode thread and an older history had to be recycled. opusDspAlgorithmResets counts algorithm switches; opusDspNonfiniteResets counts filter-history resets after non-finite PCM. Cache entries also carry an encoder-generation tag so a recycled Opus pointer does not inherit an old stream's history.",
   },
 });
 
@@ -146,7 +147,7 @@ function configPayload() {
     String(Math.round((Number(settings.bitrate) || 256) * 1000)),
     String(Math.round(Number(settings.complexity) || 10)),
     settings.musicSignal ? "1" : "0",
-    settings.stereoAlgorithm === "diffuse" ? "1" : "0",
+    settings.stereoAlgorithm === "classic" ? "0" : settings.stereoAlgorithm === "diffuse" ? "1" : "2",
   ];
   return fields.join("|");
 }
@@ -175,7 +176,7 @@ async function ensureNative() {
     throw new Error("The native DLL hash has not been generated. Run scripts/Build-StereoStage.ps1 first, then install the generated dist/stereo-stage.js file.");
   }
   nativeLibraryId = await phoenix.native.load(STEREOSTAGE_NATIVE_URL, STEREOSTAGE_NATIVE_SHA256);
-  logStatus("StereoStage 0.8.2 loaded. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
+  logStatus("StereoStage 0.8.3 loaded. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
   return nativeLibraryId;
 }
 
