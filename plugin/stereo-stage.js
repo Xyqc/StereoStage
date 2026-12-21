@@ -66,7 +66,7 @@ const settings = phoenix.settings.define({
   musicSignal: {
     type: "switch",
     title: "Music signal mode",
-    description: "Applied to detected 48 kHz Phoenix Opus voice encoders after the structural hook set validates and installs. Check phoenix.ready in native status before treating these controls as active.",
+    description: "Applied when a new 48 kHz Phoenix Opus voice encoder is initialized. Reconnect after changing this setting. The root opusCtl status reports the signal hint read back from the last initialized encoder.",
     default: true,
     onChange: () => requestApply(),
   },
