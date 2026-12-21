@@ -401,6 +401,13 @@ fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config)
         OPUS_CTL_LAST_REQUESTED[index].store(*value, Ordering::Release);
     }
     OPUS_CTL_LAST_READBACK_MATCH_MASK.store(0, Ordering::Release);
+    OPUS_CTL_LAST_SET_FAILURE_MASK.store(0, Ordering::Release);
+    OPUS_CTL_LAST_GET_FAILURE_MASK.store(0, Ordering::Release);
+    OPUS_CTL_LAST_GET_SUCCESS_MASK.store(0, Ordering::Release);
+    OPUS_CTL_LAST_FAILURE_CODE.store(-999, Ordering::Release);
+    OPUS_CTL_LAST_FAILURE_REQUEST.store(-1, Ordering::Release);
+    for value in &OPUS_CTL_LAST_READBACK { value.store(-1, Ordering::Relaxed); }
+
     let address = CTL_ADDRESS.load(Ordering::Acquire);
     if address == 0 || encoder.is_null() {
         OPUS_CTL_APPLY_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -410,12 +417,6 @@ fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config)
     // Preserve the current 0.7.7 audio settings. Check every SET result and
     // query the resulting encoder state; continue even if one CTL is rejected.
     let ctl: OpusCtl = unsafe { transmute(address) };
-    OPUS_CTL_LAST_SET_FAILURE_MASK.store(0, Ordering::Release);
-    OPUS_CTL_LAST_GET_FAILURE_MASK.store(0, Ordering::Release);
-    OPUS_CTL_LAST_GET_SUCCESS_MASK.store(0, Ordering::Release);
-    OPUS_CTL_LAST_FAILURE_CODE.store(-999, Ordering::Release);
-    OPUS_CTL_LAST_FAILURE_REQUEST.store(-1, Ordering::Release);
-    for value in &OPUS_CTL_LAST_READBACK { value.store(-1, Ordering::Relaxed); }
 
     unsafe {
         // SET failure mask bits: bitrate, complexity, VBR, DTX, bandwidth, signal, force channels.
