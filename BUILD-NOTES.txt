@@ -3,11 +3,31 @@ StereoStage 0.7.9 — measured local Opus payload rate
 
 Status
 ------
-The 0.7.9 branch stacks on 0.7.8, which itself builds on the 0.7.7 encoder-layout
-safety changes. Versions 0.7.8 and 0.7.9 have not yet been built or runtime-tested
-on the Windows host. The maintainer built 0.7.7, passed its six Cargo tests, and
-confirmed Phoenix/Opus runtime telemetry on Windows x64 against Phoenix 2.0.101989.
-Version 0.7.6 remains the last version with documented receiver-side WAV validation.
+The 0.7.9 branch stacks on 0.7.8, which builds on the 0.7.7 encoder-layout safety
+changes. The maintainer has built and loaded 0.7.9 on Windows and supplied a native
+status log confirming active Phoenix/Opus hooks, stereo packet TOCs, successful
+Opus CTL readbacks and the local payload-rate metric. The ten-test Cargo result was
+not included in that log. Version 0.7.6 remains the last version with documented
+receiver-side WAV validation.
+
+0.7.9 runtime smoke check (Windows)
+------------------------------------
+- The 0.7.9 native module loaded successfully; Phoenix, WASAPI, Opus create and
+  Opus float-encode hooks all reported ready.
+- Original WASAPI capture remained mono PCM16 at 48 kHz. All 2,697 packets passed
+  through untouched; rewrite remained disabled. One discontinuity flag was
+  observed; no silent or timestamp-error packets were counted.
+- Two 48 kHz stereo encoders were observed. Phoenix already supplied stereo mode
+  to the high-level constructor (zero forced constructor changes); the codec
+  selection hook wrote stereo-send mode twice.
+- All 1,348 returned Opus packets had stereo TOC. Pseudo-stereo processed 264
+  packets (~19.6%); no encode errors were observed.
+- Opus SET/GET counters: 14/16 calls, zero failures, GET success mask 255 and
+  requested/readback match mask 127.
+- 92,817 payload bytes over 1,294,080 samples/channel (~26.96 s) measured an
+  average local payload rate of 27,542 bit/s. Last reported packet: 156 bytes.
+- This log confirms build/load and runtime smoke validation, but it does not
+  include Cargo test output or a new receiver-side WAV recording.
 
 0.7.9 changes:
 - Aggregate Opus payload return bytes greater than two and successfully encoded
