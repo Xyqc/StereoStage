@@ -123,7 +123,7 @@ These are encoder configuration readbacks, not a measure of the bitrate that eve
 
 ### Local Opus payload rate
 
-- `opusEncodedPayloadBytes`: sum of positive byte lengths returned by the local Opus encoder.
+- `opusEncodedPayloadBytes`: sum of returned payload byte lengths greater than two bytes; Opus identifies returns of two bytes or fewer as frames that do not need transmission.
 - `opusInputSamplesPerChannel`: samples per channel represented by successful encode calls in the measurement window.
 - `opusAveragePayloadBitrateBps`: returned payload bytes × 8 divided by the corresponding 48 kHz encoded duration.
 - `opusNoTransmitFrames`: successful encode calls returning two bytes or fewer. The Opus API documents these as frames that do not need to be transmitted.
