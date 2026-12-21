@@ -22,7 +22,7 @@ The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASA
 
 - Sunbird JavaScript plugin and Rust native module.
 - Explicit Preserve source channels and Force 2-channel modes.
-- WASAPI capture-format observation with source-format preservation in diagnostic build 0.7.7.
+- WASAPI capture-format observation with source-format preservation in diagnostic build 0.7.8.
 - Copy-backed PCM16 capture processing; the borrowed WASAPI endpoint buffer is not modified.
 - Gain, balance, width and linked peak limiting for supported capture processing.
 - Phoenix codec-selection and embedded Opus hooks using structural signature validation.
