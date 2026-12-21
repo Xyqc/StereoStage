@@ -618,10 +618,19 @@ pub(super) fn payload_bitrate_bps(payload_bytes: u64, samples_per_channel: u64) 
 pub(super) fn status_json() -> String {
     let ratio = f32::from_bits(LAST_LR_DIFF_RATIO_BITS.load(Ordering::Acquire) as u32);
     let payload_bytes = ENCODED_PAYLOAD_BYTES.load(Ordering::Acquire);
+    let payload_packets = ENCODED_PAYLOAD_PACKETS.load(Ordering::Acquire);
     let input_samples = ENCODED_INPUT_SAMPLES_PER_CHANNEL.load(Ordering::Acquire);
     let payload_bitrate = payload_bitrate_bps(payload_bytes, input_samples);
+    let average_packet_bytes = if payload_packets > 0 {
+        payload_bytes as f64 / payload_packets as f64
+    } else { 0.0 };
+    let min_packet_bytes = PAYLOAD_MIN_BYTES.load(Ordering::Acquire);
+    let min_packet_bytes = if min_packet_bytes == usize::MAX { 0 } else { min_packet_bytes };
+    let max_packet_bytes = PAYLOAD_MAX_BYTES.load(Ordering::Acquire);
+    let input_buckets = &INPUT_LEVEL_BUCKETS;
+    let payload_buckets = &PAYLOAD_SIZE_BUCKETS;
     format!(
-        "{{\"ready\":{},\"connSetCodecsHook\":{},\"opusEncoderNewHook\":{},\"opusEncoderCreateHook\":{},\"opusEncodeFloatHook\":{},\"moduleBase\":\"0x{:x}\",\"textRva\":\"0x{:x}\",\"connSetCodecsRva\":\"0x{:x}\",\"opusEncoderNewRva\":\"0x{:x}\",\"opusEncoderCreateRva\":\"0x{:x}\",\"opusEncoderCtlRva\":\"0x{:x}\",\"opusEncodeFloatRva\":\"0x{:x}\",\"connSetCodecsCalls\":{},\"connStereoSendWrites\":{},\"opusEncoderNewCalls\":{},\"opusEncoderNewStereoRequests\":{},\"opusCreate48kMono\":{},\"opusCreate48kStereo\":{},\"opusEncodeFloatCalls\":{},\"opusPackets\":{},\"opusStereoTocPackets\":{},\"opusMonoTocPackets\":{},\"opusDistinctLrPackets\":{},\"opusPseudoStereoPackets\":{},\"opusPseudoStereoFrames\":{},\"opusEncodedPayloadBytes\":{},\"opusInputSamplesPerChannel\":{},\"opusAveragePayloadBitrateBps\":{},\"opusNoTransmitFrames\":{},\"opusEncodeErrors\":{},\"lastCreateChannels\":{},\"lastCreateApplication\":{},\"lastFrameSizePerChannel\":{},\"lastPacketBytes\":{},\"lastToc\":{},\"lastInputLrDifferenceRatio\":{:.6}}}",
+        "{{\"ready\":{},\"connSetCodecsHook\":{},\"opusEncoderNewHook\":{},\"opusEncoderCreateHook\":{},\"opusEncodeFloatHook\":{},\"moduleBase\":\"0x{:x}\",\"textRva\":\"0x{:x}\",\"connSetCodecsRva\":\"0x{:x}\",\"opusEncoderNewRva\":\"0x{:x}\",\"opusEncoderCreateRva\":\"0x{:x}\",\"opusEncoderCtlRva\":\"0x{:x}\",\"opusEncodeFloatRva\":\"0x{:x}\",\"connSetCodecsCalls\":{},\"connStereoSendWrites\":{},\"opusEncoderNewCalls\":{},\"opusEncoderNewStereoRequests\":{},\"opusEncoderNewAlreadyStereoCalls\":{},\"opusCreate48kMono\":{},\"opusCreate48kStereo\":{},\"opusEncodeFloatCalls\":{},\"opusPackets\":{},\"opusStereoTocPackets\":{},\"opusMonoTocPackets\":{},\"opusDistinctLrPackets\":{},\"opusPseudoStereoPackets\":{},\"opusPseudoStereoFrames\":{},\"opusEncodedPayloadBytes\":{},\"opusInputSamplesPerChannel\":{},\"opusAveragePayloadBitrateBps\":{},\"opusPayloadPackets\":{},\"opusAveragePayloadPacketBytes\":{:.2},\"opusMinPayloadPacketBytes\":{},\"opusMaxPayloadPacketBytes\":{},\"opusPayloadPacketsUnder32Bytes\":{},\"opusPayloadPackets32To63Bytes\":{},\"opusPayloadPackets64To127Bytes\":{},\"opusPayloadPackets128To255Bytes\":{},\"opusPayloadPackets256BytesOrMore\":{},\"opusInputFramesBelowMinus80Dbfs\":{},\"opusInputFramesMinus80ToMinus60Dbfs\":{},\"opusInputFramesMinus60ToMinus40Dbfs\":{},\"opusInputFramesMinus40ToMinus20Dbfs\":{},\"opusInputFramesAtOrAboveMinus20Dbfs\":{},\"opusInputFramesAlreadyStereo\":{},\"opusInputFramesMonoLikeQuiet\":{},\"opusInputFramesMonoLikeUnwidened\":{},\"opusInputFramesNonfinite\":{},\"opusNoTransmitFrames\":{},\"opusEncodeErrors\":{},\"lastCreateChannels\":{},\"lastCreateApplication\":{},\"lastFrameSizePerChannel\":{},\"lastPacketBytes\":{},\"lastToc\":{},\"lastInputLrDifferenceRatio\":{:.6}}}",
         READY.load(Ordering::Acquire),
         CONN_HOOKED.load(Ordering::Acquire),
         NEW_HOOKED.load(Ordering::Acquire),
@@ -638,6 +647,7 @@ pub(super) fn status_json() -> String {
         CONN_STEREO_WRITES.load(Ordering::Relaxed),
         NEW_CALLS.load(Ordering::Relaxed),
         NEW_STEREO_REQUESTS.load(Ordering::Relaxed),
+        NEW_ALREADY_STEREO_CALLS.load(Ordering::Relaxed),
         CREATE_48K_MONO.load(Ordering::Relaxed),
         CREATE_48K_STEREO.load(Ordering::Relaxed),
         ENCODE_CALLS.load(Ordering::Relaxed),
@@ -650,6 +660,24 @@ pub(super) fn status_json() -> String {
         payload_bytes,
         input_samples,
         payload_bitrate,
+        payload_packets,
+        average_packet_bytes,
+        min_packet_bytes,
+        max_packet_bytes,
+        payload_buckets[0].load(Ordering::Relaxed),
+        payload_buckets[1].load(Ordering::Relaxed),
+        payload_buckets[2].load(Ordering::Relaxed),
+        payload_buckets[3].load(Ordering::Relaxed),
+        payload_buckets[4].load(Ordering::Relaxed),
+        input_buckets[0].load(Ordering::Relaxed),
+        input_buckets[1].load(Ordering::Relaxed),
+        input_buckets[2].load(Ordering::Relaxed),
+        input_buckets[3].load(Ordering::Relaxed),
+        input_buckets[4].load(Ordering::Relaxed),
+        INPUT_ALREADY_STEREO_FRAMES.load(Ordering::Relaxed),
+        INPUT_MONO_LIKE_QUIET_FRAMES.load(Ordering::Relaxed),
+        INPUT_MONO_LIKE_UNWIDENED_FRAMES.load(Ordering::Relaxed),
+        INPUT_NONFINITE_FRAMES.load(Ordering::Relaxed),
         ENCODE_NO_TRANSMIT_FRAMES.load(Ordering::Relaxed),
         ENCODE_ERRORS.load(Ordering::Relaxed),
         LAST_CREATE_CHANNELS.load(Ordering::Acquire),
