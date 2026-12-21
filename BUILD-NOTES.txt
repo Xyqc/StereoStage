@@ -1,13 +1,24 @@
-StereoStage 0.7.8 — checked Opus controls and encoder readback
-=============================================================
+StereoStage 0.7.9 — measured local Opus payload rate
+====================================================
 
 Status
 ------
-The 0.7.8 branch stacks on the 0.7.7 encoder-layout safety changes. The 0.7.8
-source has not yet been built or runtime-tested on the Windows host. The maintainer
-built the 0.7.7 branch, passed its six Cargo tests, and confirmed Phoenix/Opus
-runtime telemetry on Windows x64 against Phoenix 2.0.101989. Version 0.7.6 remains
-the last version with documented receiver-side WAV validation.
+The 0.7.9 branch stacks on 0.7.8, which itself builds on the 0.7.7 encoder-layout
+safety changes. Versions 0.7.8 and 0.7.9 have not yet been built or runtime-tested
+on the Windows host. The maintainer built 0.7.7, passed its six Cargo tests, and
+confirmed Phoenix/Opus runtime telemetry on Windows x64 against Phoenix 2.0.101989.
+Version 0.7.6 remains the last version with documented receiver-side WAV validation.
+
+0.7.9 changes:
+- Aggregate positive Opus payload return bytes and successfully encoded samples per
+  channel for registered 48 kHz voice encoders.
+- Calculate a local average payload bitrate in bits/s using 48 kHz sample duration.
+- Count frames returning two bytes or fewer separately, because Opus documents
+  these frames as not needing transmission; also count negative encode returns.
+- Reset payload-byte, sample-duration, no-transmit and encode-error counters with
+  Reset session statistics.
+- Keep the audio DSP and all Opus settings unchanged; this is telemetry only.
+- Add two unit tests for the payload-rate calculation; expected Rust test-suite total is ten.
 
 0.7.8 changes:
 - Check and count the return code from each of the seven existing Opus SET CTLs;
@@ -78,7 +89,7 @@ Architecture
 ------------
 1. The Sunbird plugin exposes settings, native status, and a session-statistics
    reset action.
-2. The diagnostic 0.7.8 build preserves Phoenix's original WASAPI capture
+2. The diagnostic 0.7.9 build preserves Phoenix's original WASAPI capture
    format. The experimental mono-to-stereo Initialize substitution remains
    disabled because it caused pitch and distortion in the tested microphone path.
 3. The WASAPI GetBuffer hook copies validated stereo PCM16 packets into a
