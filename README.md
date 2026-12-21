@@ -140,7 +140,7 @@ Do not publish personal device identifiers, endpoint GUIDs, local usernames, pri
 
 ## Compatibility and versioning
 
-The source version is `0.7.3`. This maintenance revision removes unused legacy Int16/destroy-hook code, simplifies the WASAPI owned-copy processor, adds explicit session-counter reset, and sets 25% as the conservative default width. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
+The source version is `0.7.4`. This maintenance revision removes unused legacy Int16/destroy-hook code, simplifies the WASAPI owned-copy processor, adds explicit session-counter reset, and sets 25% as the conservative default width. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
 
 ## License
 
