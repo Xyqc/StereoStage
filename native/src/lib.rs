@@ -235,7 +235,7 @@ fn parse_i32(value: Option<&&str>, fallback: i32) -> i32 {
 }
 
 fn parse_width_percent(value: Option<&&str>) -> f32 {
-    (parse_f32(value, 100.0).clamp(0.0, 200.0) / 100.0)
+    parse_f32(value, 100.0).clamp(0.0, 200.0) / 100.0
 }
 
 fn update_config(raw: &str) -> String {
@@ -741,9 +741,15 @@ mod tests {
         let width_25 = "25";
         let width_100 = "100";
         let width_200 = "200";
+        let width_over = "250";
+        let width_under = "-10";
+        let invalid = "not-a-number";
         assert!((parse_width_percent(Some(&width_25)) - 0.25).abs() < 1e-6);
         assert!((parse_width_percent(Some(&width_100)) - 1.0).abs() < 1e-6);
         assert!((parse_width_percent(Some(&width_200)) - 2.0).abs() < 1e-6);
+        assert!((parse_width_percent(Some(&width_over)) - 2.0).abs() < 1e-6);
+        assert!((parse_width_percent(Some(&width_under)) - 0.0).abs() < 1e-6);
+        assert!((parse_width_percent(Some(&invalid)) - 1.0).abs() < 1e-6);
     }
 
     #[test]
