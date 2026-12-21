@@ -34,6 +34,10 @@ static CREATE_48K_MONO: AtomicU64 = AtomicU64::new(0);
 static CREATE_48K_STEREO: AtomicU64 = AtomicU64::new(0);
 static ENCODE_CALLS: AtomicU64 = AtomicU64::new(0);
 static ENCODE_PACKETS: AtomicU64 = AtomicU64::new(0);
+static ENCODED_PAYLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+static ENCODED_INPUT_SAMPLES_PER_CHANNEL: AtomicU64 = AtomicU64::new(0);
+static ENCODE_NO_TRANSMIT_FRAMES: AtomicU64 = AtomicU64::new(0);
+static ENCODE_ERRORS: AtomicU64 = AtomicU64::new(0);
 static TOC_STEREO_PACKETS: AtomicU64 = AtomicU64::new(0);
 static TOC_MONO_PACKETS: AtomicU64 = AtomicU64::new(0);
 static DISTINCT_LR_PACKETS: AtomicU64 = AtomicU64::new(0);
@@ -428,6 +432,10 @@ pub(super) fn reset_session_stats() {
     CREATE_48K_STEREO.store(0, Ordering::Relaxed);
     ENCODE_CALLS.store(0, Ordering::Relaxed);
     ENCODE_PACKETS.store(0, Ordering::Relaxed);
+    ENCODED_PAYLOAD_BYTES.store(0, Ordering::Relaxed);
+    ENCODED_INPUT_SAMPLES_PER_CHANNEL.store(0, Ordering::Relaxed);
+    ENCODE_NO_TRANSMIT_FRAMES.store(0, Ordering::Relaxed);
+    ENCODE_ERRORS.store(0, Ordering::Relaxed);
     TOC_STEREO_PACKETS.store(0, Ordering::Relaxed);
     TOC_MONO_PACKETS.store(0, Ordering::Relaxed);
     DISTINCT_LR_PACKETS.store(0, Ordering::Relaxed);
@@ -453,7 +461,25 @@ pub(super) fn record_encoder_create(fs: i32, _requested_channels: i32, encoded_c
 pub(super) fn record_encode(encoder: *mut c_void, pcm: *const f32, frame_size: i32, result: i32, data: *const u8, pseudo_stereo: bool) {
     ENCODE_CALLS.fetch_add(1, Ordering::Relaxed);
     if frame_size > 0 { LAST_FRAME_SIZE.store(frame_size, Ordering::Release); }
-    if let Some((source_channels, encoded_channels)) = encoder_channels(encoder) {
+
+    let known_encoder_layout = encoder_channels(encoder);
+    if result < 0 {
+        ENCODE_ERRORS.fetch_add(1, Ordering::Relaxed);
+    } else if known_encoder_layout.is_some() && frame_size > 0 && frame_size as usize <= MAX_FRAME_SAMPLES {
+        // Opus returns the payload byte length and frame_size is samples per
+        // channel. Accumulate against the successfully encoded audio duration.
+        ENCODED_INPUT_SAMPLES_PER_CHANNEL.fetch_add(frame_size as u64, Ordering::Relaxed);
+        if result > 0 {
+            ENCODED_PAYLOAD_BYTES.fetch_add(result as u64, Ordering::Relaxed);
+        }
+        // Opus documents payload returns of 2 bytes or less as frames that
+        // do not need to be transmitted (for example, DTX/silence markers).
+        if result <= 2 {
+            ENCODE_NO_TRANSMIT_FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    if let Some((source_channels, encoded_channels)) = known_encoder_layout {
         // Inspect interleaved L/R samples only when both the original create
         // request and the actual Opus encoder were stereo. The low-level
         // constructor no longer upgrades mono encoders behind the caller's back.
@@ -490,10 +516,20 @@ pub(super) fn record_encode(encoder: *mut c_void, pcm: *const f32, frame_size: i
     }
 }
 
+pub(super) fn payload_bitrate_bps(payload_bytes: u64, samples_per_channel: u64) -> u64 {
+    if samples_per_channel == 0 { return 0; }
+    let bits_per_second = (payload_bytes as u128 * 8u128 * 48_000u128)
+        / samples_per_channel as u128;
+    bits_per_second.min(u64::MAX as u128) as u64
+}
+
 pub(super) fn status_json() -> String {
     let ratio = f32::from_bits(LAST_LR_DIFF_RATIO_BITS.load(Ordering::Acquire) as u32);
+    let payload_bytes = ENCODED_PAYLOAD_BYTES.load(Ordering::Acquire);
+    let input_samples = ENCODED_INPUT_SAMPLES_PER_CHANNEL.load(Ordering::Acquire);
+    let payload_bitrate = payload_bitrate_bps(payload_bytes, input_samples);
     format!(
-        "{{\"ready\":{},\"connSetCodecsHook\":{},\"opusEncoderNewHook\":{},\"opusEncoderCreateHook\":{},\"opusEncodeFloatHook\":{},\"moduleBase\":\"0x{:x}\",\"textRva\":\"0x{:x}\",\"connSetCodecsRva\":\"0x{:x}\",\"opusEncoderNewRva\":\"0x{:x}\",\"opusEncoderCreateRva\":\"0x{:x}\",\"opusEncoderCtlRva\":\"0x{:x}\",\"opusEncodeFloatRva\":\"0x{:x}\",\"connSetCodecsCalls\":{},\"connStereoSendWrites\":{},\"opusEncoderNewCalls\":{},\"opusEncoderNewStereoRequests\":{},\"opusCreate48kMono\":{},\"opusCreate48kStereo\":{},\"opusEncodeFloatCalls\":{},\"opusPackets\":{},\"opusStereoTocPackets\":{},\"opusMonoTocPackets\":{},\"opusDistinctLrPackets\":{},\"opusPseudoStereoPackets\":{},\"opusPseudoStereoFrames\":{},\"lastCreateChannels\":{},\"lastCreateApplication\":{},\"lastFrameSizePerChannel\":{},\"lastPacketBytes\":{},\"lastToc\":{},\"lastInputLrDifferenceRatio\":{:.6}}}",
+        "{{\"ready\":{},\"connSetCodecsHook\":{},\"opusEncoderNewHook\":{},\"opusEncoderCreateHook\":{},\"opusEncodeFloatHook\":{},\"moduleBase\":\"0x{:x}\",\"textRva\":\"0x{:x}\",\"connSetCodecsRva\":\"0x{:x}\",\"opusEncoderNewRva\":\"0x{:x}\",\"opusEncoderCreateRva\":\"0x{:x}\",\"opusEncoderCtlRva\":\"0x{:x}\",\"opusEncodeFloatRva\":\"0x{:x}\",\"connSetCodecsCalls\":{},\"connStereoSendWrites\":{},\"opusEncoderNewCalls\":{},\"opusEncoderNewStereoRequests\":{},\"opusCreate48kMono\":{},\"opusCreate48kStereo\":{},\"opusEncodeFloatCalls\":{},\"opusPackets\":{},\"opusStereoTocPackets\":{},\"opusMonoTocPackets\":{},\"opusDistinctLrPackets\":{},\"opusPseudoStereoPackets\":{},\"opusPseudoStereoFrames\":{},\"opusEncodedPayloadBytes\":{},\"opusInputSamplesPerChannel\":{},\"opusAveragePayloadBitrateBps\":{},\"opusNoTransmitFrames\":{},\"opusEncodeErrors\":{},\"lastCreateChannels\":{},\"lastCreateApplication\":{},\"lastFrameSizePerChannel\":{},\"lastPacketBytes\":{},\"lastToc\":{},\"lastInputLrDifferenceRatio\":{:.6}}}",
         READY.load(Ordering::Acquire),
         CONN_HOOKED.load(Ordering::Acquire),
         NEW_HOOKED.load(Ordering::Acquire),
@@ -519,6 +555,11 @@ pub(super) fn status_json() -> String {
         DISTINCT_LR_PACKETS.load(Ordering::Relaxed),
         PSEUDO_STEREO_PACKETS.load(Ordering::Relaxed),
         PSEUDO_STEREO_FRAMES.load(Ordering::Relaxed),
+        payload_bytes,
+        input_samples,
+        payload_bitrate,
+        ENCODE_NO_TRANSMIT_FRAMES.load(Ordering::Relaxed),
+        ENCODE_ERRORS.load(Ordering::Relaxed),
         LAST_CREATE_CHANNELS.load(Ordering::Acquire),
         LAST_CREATE_APP.load(Ordering::Acquire),
         LAST_FRAME_SIZE.load(Ordering::Acquire),
