@@ -11,7 +11,7 @@ StereoStage is **not** a way to recover independent left/right microphone inform
 The current development configuration uses the following path:
 
 1. **Sunbird plugin UI** exposes the StereoStage controls and native status.
-2. **Guarded WASAPI format adapter** observes the target microphone capture client. In explicit Force 2-channel mode, it only attempts the mono-to-stereo client-format substitution for the narrowly validated shared-mode, non-RAW, `AUTOCONVERTPCM` case. It asks the same `IAudioClient` whether the exact stereo PCM16 format is supported and changes the `Initialize` format only when that query returns `S_OK`.
+2. **WASAPI format observer** observes the target microphone capture client but preserves Phoenix's original mono format. Diagnostic build 0.7.5 deliberately disables the mono-to-stereo `Initialize` substitution so the Phoenix/Opus send-path experiment can be isolated from Windows capture negotiation.
 3. **WASAPI capture copy path** leaves mono-origin capture packets untouched. For genuine stereo-origin PCM16 capture, it can copy packets into an owned buffer for optional gain, balance, width and linked limiting. It does not write into the borrowed endpoint buffer.
 4. **Phoenix send-path hooks** request stereo send selection and a two-channel Opus encoder in Force 2-channel mode. The resolver targets the embedded Opus implementation in `discord_media_core.dll`; it does not depend on a separate `opus.dll` export.
 5. **Opus-boundary pseudo-stereo fallback** checks the interleaved float PCM immediately before `opus_encode_float`. If the encoder is known to be stereo and the input is effectively dual-mono, it creates a low-level delayed/high-passed side signal in an owned per-thread scratch buffer. If meaningful left/right differences are already present, the input passes through unchanged.
@@ -22,7 +22,7 @@ The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASA
 
 - Sunbird JavaScript plugin and Rust native module.
 - Explicit Preserve source channels and Force 2-channel modes.
-- Guarded WASAPI format substitution with same-client `IsFormatSupported` validation.
+- WASAPI capture-format observation with source-format preservation in diagnostic build 0.7.5.
 - Copy-backed PCM16 capture processing; the borrowed WASAPI endpoint buffer is not modified.
 - Gain, balance, width and linked peak limiting for supported capture processing.
 - Phoenix codec-selection and embedded Opus hooks using structural signature validation.
@@ -127,7 +127,7 @@ The development tests used a separate receiver-side recording and a local WAV an
 
 - Pseudo-stereo is synthetic. It cannot reconstruct independent left/right microphone signals that the physical source did not capture.
 - Phoenix hooks rely on internal implementation details and structural signatures. Phoenix updates can change these internals; a signature match is not a guarantee of ABI compatibility.
-- The WASAPI format substitution is deliberately guarded, but it is still an experimental compatibility technique. It should leave the original format untouched when its preconditions are not met or the exact candidate is not accepted.
+- The earlier WASAPI format substitution was experimental. Diagnostic build 0.7.5 disables it and retains the original microphone capture format because Force 2-channel mode caused pitch and distortion problems in testing.
 - Shared-mode `AUTOCONVERTPCM` and system audio processing remain part of the Windows capture path. The format rewrite does not change the endpoint's configured mix format, Windows device settings, drivers or Equalizer APO configuration.
 - Stereo TOC and encoder-side telemetry do not prove network delivery or remote playback. Verify with a separate receiving client and an actual recording.
 - The project is not affiliated with, endorsed by, or supported by Discord.
@@ -140,7 +140,7 @@ Do not publish personal device identifiers, endpoint GUIDs, local usernames, pri
 
 ## Compatibility and versioning
 
-The source version is `0.7.4`. This maintenance revision removes unused legacy Int16/destroy-hook code, simplifies the WASAPI owned-copy processor, adds explicit session-counter reset, and sets 25% as the conservative default width. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
+The source version is `0.7.5`. This maintenance revision removes unused legacy Int16/destroy-hook code, simplifies the WASAPI owned-copy processor, adds explicit session-counter reset, and sets 25% as the conservative default width. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
 
 ## License
 
