@@ -453,8 +453,11 @@ pub(super) fn record_encoder_create(fs: i32, _requested_channels: i32, encoded_c
 pub(super) fn record_encode(encoder: *mut c_void, pcm: *const f32, frame_size: i32, result: i32, data: *const u8, pseudo_stereo: bool) {
     ENCODE_CALLS.fetch_add(1, Ordering::Relaxed);
     if frame_size > 0 { LAST_FRAME_SIZE.store(frame_size, Ordering::Release); }
-    if let Some((_source_channels, encoded_channels)) = encoder_channels(encoder) {
-        if encoded_channels == 2 && !pcm.is_null() && frame_size > 0 && frame_size as usize <= MAX_FRAME_SAMPLES {
+    if let Some((source_channels, encoded_channels)) = encoder_channels(encoder) {
+        // Inspect interleaved L/R samples only when both the original create
+        // request and the actual Opus encoder were stereo. The low-level
+        // constructor no longer upgrades mono encoders behind the caller's back.
+        if source_channels == 2 && encoded_channels == 2 && !pcm.is_null() && frame_size > 0 && frame_size as usize <= MAX_FRAME_SAMPLES {
             let frames = frame_size as usize;
             let mut diff_energy = 0.0f64;
             let mut signal_energy = 0.0f64;
