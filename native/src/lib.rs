@@ -769,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn opus_constructor_channel_counts_are_not_rewritten() {
+    fn only_mono_and_stereo_encoders_are_registered() {
         assert!(is_supported_opus_channel_count(1));
         assert!(is_supported_opus_channel_count(2));
         assert!(!is_supported_opus_channel_count(0));
