@@ -1046,4 +1046,27 @@ mod tests {
         assert_eq!(phoenix::payload_bitrate_bps(1_280, 0), 0);
     }
 
+    #[test]
+    fn opus_input_level_buckets_use_documented_dbfs_thresholds() {
+        assert_eq!(phoenix::input_level_bucket(0.000099), 0); // below -80 dBFS
+        assert_eq!(phoenix::input_level_bucket(0.0001), 1);   // -80 to -60 dBFS
+        assert_eq!(phoenix::input_level_bucket(0.001), 2);    // -60 to -40 dBFS
+        assert_eq!(phoenix::input_level_bucket(0.01), 3);     // -40 to -20 dBFS
+        assert_eq!(phoenix::input_level_bucket(0.1), 4);      // at/above -20 dBFS
+        assert_eq!(phoenix::input_level_bucket(f64::NAN), 0);
+    }
+
+    #[test]
+    fn opus_payload_size_buckets_cover_packet_boundaries() {
+        assert_eq!(phoenix::payload_size_bucket(3), 0);
+        assert_eq!(phoenix::payload_size_bucket(31), 0);
+        assert_eq!(phoenix::payload_size_bucket(32), 1);
+        assert_eq!(phoenix::payload_size_bucket(63), 1);
+        assert_eq!(phoenix::payload_size_bucket(64), 2);
+        assert_eq!(phoenix::payload_size_bucket(127), 2);
+        assert_eq!(phoenix::payload_size_bucket(128), 3);
+        assert_eq!(phoenix::payload_size_bucket(255), 3);
+        assert_eq!(phoenix::payload_size_bucket(256), 4);
+    }
+
 }
