@@ -23,6 +23,15 @@ const OPUS_SET_COMPLEXITY_REQUEST: i32 = 4010;
 const OPUS_SET_DTX_REQUEST: i32 = 4016;
 const OPUS_SET_FORCE_CHANNELS_REQUEST: i32 = 4022;
 const OPUS_SET_SIGNAL_REQUEST: i32 = 4024;
+const OPUS_GET_APPLICATION_REQUEST: i32 = 4001;
+const OPUS_GET_BITRATE_REQUEST: i32 = 4003;
+const OPUS_GET_VBR_REQUEST: i32 = 4007;
+const OPUS_GET_BANDWIDTH_REQUEST: i32 = 4009;
+const OPUS_GET_COMPLEXITY_REQUEST: i32 = 4011;
+const OPUS_GET_DTX_REQUEST: i32 = 4017;
+const OPUS_GET_FORCE_CHANNELS_REQUEST: i32 = 4023;
+const OPUS_GET_SIGNAL_REQUEST: i32 = 4025;
+const OPUS_OK: i32 = 0;
 const OPUS_BANDWIDTH_FULLBAND: i32 = 1105;
 const OPUS_SIGNAL_MUSIC: i32 = 3002;
 const MAX_FRAME_SAMPLES: usize = 5760;
@@ -119,6 +128,31 @@ static HOOK_ERROR: Mutex<String> = Mutex::new(String::new());
 static CREATE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ENCODE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static CTL_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+
+// Checked Opus encoder-control diagnostics. Failure masks describe the last
+// initialized encoder; counters aggregate the current session.
+static OPUS_CTL_APPLY_CALLS: AtomicU64 = AtomicU64::new(0);
+static OPUS_CTL_APPLY_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static OPUS_CTL_SET_CALLS: AtomicU64 = AtomicU64::new(0);
+static OPUS_CTL_SET_FAILURES: AtomicU64 = AtomicU64::new(0);
+static OPUS_CTL_GET_CALLS: AtomicU64 = AtomicU64::new(0);
+static OPUS_CTL_GET_FAILURES: AtomicU64 = AtomicU64::new(0);
+static OPUS_CTL_LAST_SET_FAILURE_MASK: AtomicUsize = AtomicUsize::new(0);
+static OPUS_CTL_LAST_GET_FAILURE_MASK: AtomicUsize = AtomicUsize::new(0);
+static OPUS_CTL_LAST_GET_SUCCESS_MASK: AtomicUsize = AtomicUsize::new(0);
+static OPUS_CTL_LAST_FAILURE_CODE: AtomicI32 = AtomicI32::new(-999);
+static OPUS_CTL_LAST_FAILURE_REQUEST: AtomicI32 = AtomicI32::new(-1);
+static OPUS_CTL_LAST_ENCODER_CHANNELS: AtomicI32 = AtomicI32::new(-1);
+static OPUS_CTL_LAST_READBACK_MATCH_MASK: AtomicUsize = AtomicUsize::new(0);
+static OPUS_CTL_LAST_REQUESTED: [AtomicI32; 7] = [
+    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
+    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
+    AtomicI32::new(-1),
+];
+static OPUS_CTL_LAST_READBACK: [AtomicI32; 8] = [
+    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
+    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
+];
 static HOOK_TARGET_CREATE: AtomicUsize = AtomicUsize::new(0);
 static HOOK_TARGET_ENCODE: AtomicUsize = AtomicUsize::new(0);
 static MODULE_NAME: Mutex<String> = Mutex::new(String::new());
@@ -325,22 +359,163 @@ fn process_stereo(samples: &mut [f32], cfg: Config) {
     }
 }
 
-fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config) {
-    let address = CTL_ADDRESS.load(Ordering::Acquire);
-    if address == 0 || encoder.is_null() { return; }
-    // libopus exposes opus_encoder_ctl as a C variadic function. We call only
-    // integer-valued SET requests documented by the Opus 1.5 API.
-    type OpusCtl = unsafe extern "C" fn(*mut c_void, i32, ...) -> i32;
-    let ctl: OpusCtl = unsafe { transmute(address) };
-    unsafe {
-        let _ = ctl(encoder, OPUS_SET_BITRATE_REQUEST, cfg.bitrate);
-        let _ = ctl(encoder, OPUS_SET_COMPLEXITY_REQUEST, cfg.complexity);
-        let _ = ctl(encoder, OPUS_SET_VBR_REQUEST, 1i32);
-        let _ = ctl(encoder, OPUS_SET_DTX_REQUEST, 0i32);
-        let _ = ctl(encoder, OPUS_SET_BANDWIDTH_REQUEST, OPUS_BANDWIDTH_FULLBAND);
-        let _ = ctl(encoder, OPUS_SET_SIGNAL_REQUEST, if cfg.music { OPUS_SIGNAL_MUSIC } else { 3001i32 });
-        let _ = ctl(encoder, OPUS_SET_FORCE_CHANNELS_REQUEST, if encoded_channels == 2 { 2i32 } else { 1i32 });
+type OpusCtl = unsafe extern "C" fn(*mut c_void, i32, ...) -> i32;
+
+unsafe fn opus_ctl_set(ctl: OpusCtl, encoder: *mut c_void, request: i32, value: i32, bit: usize) {
+    let result = unsafe { ctl(encoder, request, value) };
+    OPUS_CTL_SET_CALLS.fetch_add(1, Ordering::Relaxed);
+    if result != OPUS_OK {
+        OPUS_CTL_SET_FAILURES.fetch_add(1, Ordering::Relaxed);
+        OPUS_CTL_LAST_SET_FAILURE_MASK.fetch_or(1usize << bit, Ordering::AcqRel);
+        OPUS_CTL_LAST_FAILURE_CODE.store(result, Ordering::Release);
+        OPUS_CTL_LAST_FAILURE_REQUEST.store(request, Ordering::Release);
     }
+}
+
+unsafe fn opus_ctl_get(ctl: OpusCtl, encoder: *mut c_void, request: i32, output: &AtomicI32, bit: usize) {
+    let mut value = -1i32;
+    let result = unsafe { ctl(encoder, request, &mut value as *mut i32) };
+    OPUS_CTL_GET_CALLS.fetch_add(1, Ordering::Relaxed);
+    if result == OPUS_OK {
+        output.store(value, Ordering::Release);
+        OPUS_CTL_LAST_GET_SUCCESS_MASK.fetch_or(1usize << bit, Ordering::AcqRel);
+    } else {
+        output.store(-1, Ordering::Release);
+        OPUS_CTL_GET_FAILURES.fetch_add(1, Ordering::Relaxed);
+        OPUS_CTL_LAST_GET_FAILURE_MASK.fetch_or(1usize << bit, Ordering::AcqRel);
+        OPUS_CTL_LAST_FAILURE_CODE.store(result, Ordering::Release);
+        OPUS_CTL_LAST_FAILURE_REQUEST.store(request, Ordering::Release);
+    }
+}
+
+fn opus_ctl_readback_match_mask(requested: &[i32; 7], readback: &[i32; 8], get_success_mask: usize) -> usize {
+    let mut match_mask = 0usize;
+    for index in 0..7 {
+        let readback_index = index + 1; // GET index zero is encoder application.
+        if (get_success_mask & (1usize << readback_index)) != 0
+            && requested[index] == readback[readback_index]
+        {
+            match_mask |= 1usize << index;
+        }
+    }
+    match_mask
+}
+
+fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config) {
+    OPUS_CTL_APPLY_CALLS.fetch_add(1, Ordering::Relaxed);
+    let requested_channels = if encoded_channels == 2 { 2 } else { 1 };
+    OPUS_CTL_LAST_ENCODER_CHANNELS.store(encoded_channels, Ordering::Release);
+    let requested = [
+        cfg.bitrate, cfg.complexity, 1, 0, OPUS_BANDWIDTH_FULLBAND,
+        if cfg.music { OPUS_SIGNAL_MUSIC } else { 3001 },
+        requested_channels,
+    ];
+    for (index, value) in requested.iter().enumerate() {
+        OPUS_CTL_LAST_REQUESTED[index].store(*value, Ordering::Release);
+    }
+    OPUS_CTL_LAST_READBACK_MATCH_MASK.store(0, Ordering::Release);
+    OPUS_CTL_LAST_SET_FAILURE_MASK.store(0, Ordering::Release);
+    OPUS_CTL_LAST_GET_FAILURE_MASK.store(0, Ordering::Release);
+    OPUS_CTL_LAST_GET_SUCCESS_MASK.store(0, Ordering::Release);
+    OPUS_CTL_LAST_FAILURE_CODE.store(-999, Ordering::Release);
+    OPUS_CTL_LAST_FAILURE_REQUEST.store(-1, Ordering::Release);
+    for value in &OPUS_CTL_LAST_READBACK { value.store(-1, Ordering::Relaxed); }
+
+    let address = CTL_ADDRESS.load(Ordering::Acquire);
+    if address == 0 || encoder.is_null() {
+        OPUS_CTL_APPLY_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    // Preserve the current 0.7.7 audio settings. Check every SET result and
+    // query the resulting encoder state; continue even if one CTL is rejected.
+    let ctl: OpusCtl = unsafe { transmute(address) };
+
+    unsafe {
+        // SET failure mask bits: bitrate, complexity, VBR, DTX, bandwidth, signal, force channels.
+        opus_ctl_set(ctl, encoder, OPUS_SET_BITRATE_REQUEST, cfg.bitrate, 0);
+        opus_ctl_set(ctl, encoder, OPUS_SET_COMPLEXITY_REQUEST, cfg.complexity, 1);
+        opus_ctl_set(ctl, encoder, OPUS_SET_VBR_REQUEST, 1, 2);
+        opus_ctl_set(ctl, encoder, OPUS_SET_DTX_REQUEST, 0, 3);
+        opus_ctl_set(ctl, encoder, OPUS_SET_BANDWIDTH_REQUEST, OPUS_BANDWIDTH_FULLBAND, 4);
+        opus_ctl_set(ctl, encoder, OPUS_SET_SIGNAL_REQUEST, if cfg.music { OPUS_SIGNAL_MUSIC } else { 3001 }, 5);
+        opus_ctl_set(ctl, encoder, OPUS_SET_FORCE_CHANNELS_REQUEST, if encoded_channels == 2 { 2 } else { 1 }, 6);
+
+        // GET success/failure mask bits: application, bitrate, complexity, VBR,
+        // DTX, bandwidth, signal, forced channel mode (bit 0 through bit 7).
+        opus_ctl_get(ctl, encoder, OPUS_GET_APPLICATION_REQUEST, &OPUS_CTL_LAST_READBACK[0], 0);
+        opus_ctl_get(ctl, encoder, OPUS_GET_BITRATE_REQUEST, &OPUS_CTL_LAST_READBACK[1], 1);
+        opus_ctl_get(ctl, encoder, OPUS_GET_COMPLEXITY_REQUEST, &OPUS_CTL_LAST_READBACK[2], 2);
+        opus_ctl_get(ctl, encoder, OPUS_GET_VBR_REQUEST, &OPUS_CTL_LAST_READBACK[3], 3);
+        opus_ctl_get(ctl, encoder, OPUS_GET_DTX_REQUEST, &OPUS_CTL_LAST_READBACK[4], 4);
+        opus_ctl_get(ctl, encoder, OPUS_GET_BANDWIDTH_REQUEST, &OPUS_CTL_LAST_READBACK[5], 5);
+        opus_ctl_get(ctl, encoder, OPUS_GET_SIGNAL_REQUEST, &OPUS_CTL_LAST_READBACK[6], 6);
+        opus_ctl_get(ctl, encoder, OPUS_GET_FORCE_CHANNELS_REQUEST, &OPUS_CTL_LAST_READBACK[7], 7);
+    }
+
+    // Compare requested values with readbacks only when the matching GET succeeded.
+    let requested_snapshot = requested;
+    let readback_snapshot = [
+        OPUS_CTL_LAST_READBACK[0].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[1].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[2].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[3].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[4].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[5].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[6].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[7].load(Ordering::Acquire),
+    ];
+    let get_success = OPUS_CTL_LAST_GET_SUCCESS_MASK.load(Ordering::Acquire);
+    let match_mask = opus_ctl_readback_match_mask(&requested_snapshot, &readback_snapshot, get_success);
+    OPUS_CTL_LAST_READBACK_MATCH_MASK.store(match_mask, Ordering::Release);
+}
+
+fn reset_opus_ctl_stats() {
+    OPUS_CTL_APPLY_CALLS.store(0, Ordering::Relaxed);
+    OPUS_CTL_APPLY_SKIPPED.store(0, Ordering::Relaxed);
+    OPUS_CTL_SET_CALLS.store(0, Ordering::Relaxed);
+    OPUS_CTL_SET_FAILURES.store(0, Ordering::Relaxed);
+    OPUS_CTL_GET_CALLS.store(0, Ordering::Relaxed);
+    OPUS_CTL_GET_FAILURES.store(0, Ordering::Relaxed);
+    OPUS_CTL_LAST_SET_FAILURE_MASK.store(0, Ordering::Relaxed);
+    OPUS_CTL_LAST_GET_FAILURE_MASK.store(0, Ordering::Relaxed);
+    OPUS_CTL_LAST_GET_SUCCESS_MASK.store(0, Ordering::Relaxed);
+    OPUS_CTL_LAST_FAILURE_CODE.store(-999, Ordering::Relaxed);
+    OPUS_CTL_LAST_FAILURE_REQUEST.store(-1, Ordering::Relaxed);
+    OPUS_CTL_LAST_ENCODER_CHANNELS.store(-1, Ordering::Relaxed);
+    OPUS_CTL_LAST_READBACK_MATCH_MASK.store(0, Ordering::Relaxed);
+    for value in &OPUS_CTL_LAST_REQUESTED { value.store(-1, Ordering::Relaxed); }
+    for value in &OPUS_CTL_LAST_READBACK { value.store(-1, Ordering::Relaxed); }
+}
+
+fn opus_ctl_status_json() -> String {
+    let requested = &OPUS_CTL_LAST_REQUESTED;
+    let values = &OPUS_CTL_LAST_READBACK;
+    format!(
+        "{{\"available\":{},\"applyCalls\":{},\"applySkippedNoAddress\":{},\"setCalls\":{},\"setFailures\":{},\"getCalls\":{},\"getFailures\":{},\"lastSetFailureMask\":{},\"lastGetFailureMask\":{},\"lastGetSuccessMask\":{},\"lastReadbackMatchMask\":{},\"lastFailureCode\":{},\"lastFailureRequest\":{},\"lastEncoderChannels\":{},\"lastRequested\":{{\"bitrate\":{},\"complexity\":{},\"vbr\":{},\"dtx\":{},\"bandwidth\":{},\"signal\":{},\"forceChannels\":{}}},\"lastReadback\":{{\"application\":{},\"bitrate\":{},\"complexity\":{},\"vbr\":{},\"dtx\":{},\"bandwidth\":{},\"signal\":{},\"forceChannels\":{}}}}}",
+        CTL_ADDRESS.load(Ordering::Acquire) != 0,
+        OPUS_CTL_APPLY_CALLS.load(Ordering::Relaxed),
+        OPUS_CTL_APPLY_SKIPPED.load(Ordering::Relaxed),
+        OPUS_CTL_SET_CALLS.load(Ordering::Relaxed),
+        OPUS_CTL_SET_FAILURES.load(Ordering::Relaxed),
+        OPUS_CTL_GET_CALLS.load(Ordering::Relaxed),
+        OPUS_CTL_GET_FAILURES.load(Ordering::Relaxed),
+        OPUS_CTL_LAST_SET_FAILURE_MASK.load(Ordering::Acquire),
+        OPUS_CTL_LAST_GET_FAILURE_MASK.load(Ordering::Acquire),
+        OPUS_CTL_LAST_GET_SUCCESS_MASK.load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK_MATCH_MASK.load(Ordering::Acquire),
+        OPUS_CTL_LAST_FAILURE_CODE.load(Ordering::Acquire),
+        OPUS_CTL_LAST_FAILURE_REQUEST.load(Ordering::Acquire),
+        OPUS_CTL_LAST_ENCODER_CHANNELS.load(Ordering::Acquire),
+        requested[0].load(Ordering::Acquire), requested[1].load(Ordering::Acquire),
+        requested[2].load(Ordering::Acquire), requested[3].load(Ordering::Acquire),
+        requested[4].load(Ordering::Acquire), requested[5].load(Ordering::Acquire),
+        requested[6].load(Ordering::Acquire),
+        values[0].load(Ordering::Acquire), values[1].load(Ordering::Acquire),
+        values[2].load(Ordering::Acquire), values[3].load(Ordering::Acquire),
+        values[4].load(Ordering::Acquire), values[5].load(Ordering::Acquire),
+        values[6].load(Ordering::Acquire), values[7].load(Ordering::Acquire),
+    )
 }
 
 fn reply(reply_fn: Reply, slot: *mut c_void, value: &str) {
@@ -451,6 +626,7 @@ pub unsafe extern "C" fn stereostage_reset_session_stats(_arg: *const u8, _len: 
         wasapi::reset_session_stats();
         phoenix::reset_session_stats();
         PSEUDO_STEREO_LAYOUT_BYPASS_CALLS.store(0, Ordering::Relaxed);
+        reset_opus_ctl_stats();
         reply(reply_fn, slot, "Session audio counters reset. Hook readiness and the last negotiated-format snapshot are retained; reconnect to voice for a fresh codec/capture window.");
     }
     #[cfg(not(windows))]
@@ -489,8 +665,9 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
     let phoenix_status = phoenix::status_json();
     #[cfg(not(windows))]
     let phoenix_status = "{}".to_owned();
+    let opus_ctl_status = opus_ctl_status_json();
     let status = format!(
-        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.7.7 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{}}}",
+        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.7.8 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
         env!("CARGO_PKG_VERSION"),
         cfg.enabled,
         CREATE_HOOKED.load(Ordering::Relaxed),
@@ -509,6 +686,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
         error,
         wasapi_status,
         phoenix_status,
+        opus_ctl_status,
     );
     reply(reply_fn, slot, &status);
 }
@@ -821,4 +999,37 @@ mod tests {
         assert!(pcm[0].abs() < 1.0);
         assert!(pcm[1].abs() < 1.0);
     }
+
+    #[test]
+    fn opus_get_request_ids_match_libopus_encoder_ctls() {
+        assert_eq!(
+            [
+                OPUS_GET_APPLICATION_REQUEST,
+                OPUS_GET_BITRATE_REQUEST,
+                OPUS_GET_VBR_REQUEST,
+                OPUS_GET_BANDWIDTH_REQUEST,
+                OPUS_GET_COMPLEXITY_REQUEST,
+                OPUS_GET_DTX_REQUEST,
+                OPUS_GET_FORCE_CHANNELS_REQUEST,
+                OPUS_GET_SIGNAL_REQUEST,
+            ],
+            [4001, 4003, 4007, 4009, 4011, 4017, 4023, 4025]
+        );
+    }
+
+    #[test]
+    fn opus_ctl_match_mask_requires_successful_matching_readbacks() {
+        let requested = [256_000, 10, 1, 0, 1105, 3002, 2];
+        let readback = [2049, 256_000, 10, 1, 0, 1105, 3002, 2];
+        assert_eq!(opus_ctl_readback_match_mask(&requested, &readback, 0xff), 0x7f);
+
+        let mut mismatch = readback;
+        mismatch[3] = 0;
+        assert_eq!(opus_ctl_readback_match_mask(&requested, &mismatch, 0xff), 0x7b);
+
+        // If the bandwidth GET (bit 5) failed, its matching SET value is not
+        // credited in the SET/GET match mask (bandwidth is match bit 4).
+        assert_eq!(opus_ctl_readback_match_mask(&requested, &readback, 0xff & !(1 << 5)), 0x6f);
+    }
+
 }

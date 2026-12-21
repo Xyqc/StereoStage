@@ -1,5 +1,5 @@
 // @description StereoStage experimental WASAPI capture, Phoenix Opus send-path and stereo telemetry adapter for Discord Phoenix through Sunbird.
-// @version 0.7.7
+// @version 0.7.8
 // @author Custom project build
 // @warning Experimental: opt-in force-stereo mode preserves the original WASAPI microphone capture format in this diagnostic build. Native-code approval is required.
 // @platform windows-x86_64
@@ -35,7 +35,7 @@ const settings = phoenix.settings.define({
   outputMode: {
     type: "select",
     title: "Output channel mode",
-    description: "Diagnostic build 0.7.7 deliberately preserves the original WASAPI microphone capture format. Force 2-channel mode requests stereo at Phoenix's higher-level encoder wrapper and leaves the original WASAPI capture format unchanged. The low-level Opus create hook preserves its caller's mono/stereo channel count to avoid mismatching the PCM layout. The native status then reports actual encoder channel arguments, successful Opus packet TOC stereo bits, and whether the encoded PCM has different left/right samples. This is still pseudo-stereo when the microphone endpoint mix is mono. Rejoin voice after switching.",
+    description: "Diagnostic build 0.7.8 deliberately preserves the original WASAPI microphone capture format. Force 2-channel mode requests stereo at Phoenix's higher-level encoder wrapper and leaves the original WASAPI capture format unchanged. The low-level Opus create hook preserves its caller's mono/stereo channel count to avoid mismatching the PCM layout. The native status then reports actual encoder channel arguments, successful Opus packet TOC stereo bits, and whether the encoded PCM has different left/right samples. This is still pseudo-stereo when the microphone endpoint mix is mono. Rejoin voice after switching.",
     options: [
       { value: "preserve", label: "Preserve source channels" },
       { value: "force-stereo", label: "Force 2-channel Opus + encoder-boundary pseudo-stereo" },
@@ -46,7 +46,7 @@ const settings = phoenix.settings.define({
   bitrate: {
     type: "number",
     title: "Opus bitrate (kbit/s)",
-    description: "Applied to detected 48 kHz Phoenix Opus voice encoders after the structural hook set validates and installs. Check phoenix.ready in native status before treating these controls as active.",
+    description: "Applied when a new 48 kHz Phoenix Opus voice encoder is initialized. Reconnect after changing these settings. The root opusCtl status reports SET failures and actual values read back from the last initialized encoder.",
     min: 64,
     max: 512,
     step: 16,
@@ -56,7 +56,7 @@ const settings = phoenix.settings.define({
   complexity: {
     type: "number",
     title: "Opus complexity",
-    description: "Applied to detected 48 kHz Phoenix Opus voice encoders after the structural hook set validates and installs. Check phoenix.ready in native status before treating these controls as active.",
+    description: "Applied when a new 48 kHz Phoenix Opus voice encoder is initialized. Reconnect after changing these settings. The root opusCtl status reports SET failures and actual values read back from the last initialized encoder.",
     min: 1,
     max: 10,
     step: 1,
@@ -66,7 +66,7 @@ const settings = phoenix.settings.define({
   musicSignal: {
     type: "switch",
     title: "Music signal mode",
-    description: "Applied to detected 48 kHz Phoenix Opus voice encoders after the structural hook set validates and installs. Check phoenix.ready in native status before treating these controls as active.",
+    description: "Applied when a new 48 kHz Phoenix Opus voice encoder is initialized. Reconnect after changing this setting. The root opusCtl status reports the signal hint read back from the last initialized encoder.",
     default: true,
     onChange: () => requestApply(),
   },
@@ -120,7 +120,7 @@ const settings = phoenix.settings.define({
   },
   showStatus: {
     type: "notice",
-    title: "Status is written to the Sunbird Console. First check phoenix.ready and the Phoenix/WASAPI hook flags. Then check opusCreate48kStereo, opusPackets, opusStereoTocPackets, opusPseudoStereoPackets, opusDistinctLrPackets and pseudoStereoLayoutBypassCalls. WASAPI status also reports silent, discontinuity and timestamp-error capture packet counts. Use Reset session statistics before a controlled test; reconnect to voice to observe fresh codec-selection and capture-initialization events. Stereo TOC is local encoder evidence; a separate remote listener is still needed to confirm playback.",
+    title: "Status is written to the Sunbird Console. Check phoenix.ready and the Phoenix/WASAPI hooks first. The root opusCtl object reports checked encoder controls: setCalls should rise by 7 per initialized encoder, getCalls by 8, and failure counts should remain zero. lastGetSuccessMask 255 means all eight readbacks succeeded, and lastReadbackMatchMask 127 means all seven requested values match their Opus readbacks; lastSetFailureMask and lastGetFailureMask identify rejected requests by bit position (SET: bitrate, complexity, VBR, DTX, bandwidth, signal, force channels; GET: application, bitrate, complexity, VBR, DTX, bandwidth, signal, force channels). lastReadback contains values returned by Opus for the last initialized encoder: bitrate is in bits/s, application 2048 is VOIP and 2049 is AUDIO, bandwidth 1105 is FULLBAND, signal 3001 is VOICE and 3002 is MUSIC, and forceChannels is 1 for mono or 2 for stereo. WASAPI status also reports silent, discontinuity and timestamp-error packet flags. Use Reset session statistics before reconnecting for a fresh measurement window. Stereo TOC is local encoder evidence, not remote delivery confirmation.",
   },
 });
 
@@ -163,7 +163,7 @@ async function ensureNative() {
     throw new Error("The native DLL hash has not been generated. Run scripts/Build-StereoStage.ps1 first, then install the generated dist/stereo-stage.js file.");
   }
   nativeLibraryId = await phoenix.native.load(STEREOSTAGE_NATIVE_URL, STEREOSTAGE_NATIVE_SHA256);
-  logStatus("StereoStage 0.7.7 loaded. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
+  logStatus("StereoStage 0.7.8 loaded. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
   return nativeLibraryId;
 }
 
