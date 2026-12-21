@@ -49,6 +49,12 @@ const OPUS_PSEUDO_DELAY_FRAMES: usize = 336; // 7 ms at 48 kHz
 const DIFFUSER_STAGE_LENGTHS: [usize; 4] = [149, 211, 263, 293];
 const DIFFUSER_STAGE_GAINS: [f32; 4] = [0.65, -0.65, 0.65, -0.65];
 const DIFFUSER_MAX_DELAY: usize = 293;
+const TRANSIENT_DIFFUSER_STAGE_LENGTHS: [usize; 4] = [11, 17, 23, 31];
+const TRANSIENT_BLOCK_SAMPLES: usize = 40; // 0.833 ms at 48 kHz
+const TRANSIENT_HOLD_BLOCKS: usize = 10; // 8.33 ms
+const TRANSIENT_INHIBIT_BLOCKS: usize = 16; // 13.33 ms
+const TRANSIENT_MIN_RMS: f32 = 0.003;
+const TRANSIENT_ENERGY_RATIO: f32 = 2.8;
 const DIFFUSE_MODE_FADE_SAMPLES: usize = 480; // 10 ms at 48 kHz
 
 /// Four serial Schroeder all-pass sections. Each stage has unity magnitude
@@ -74,9 +80,14 @@ impl AllpassDiffuser {
 
     #[inline]
     fn process(&mut self, input: f32) -> f32 {
+        self.process_with_lengths(input, &DIFFUSER_STAGE_LENGTHS)
+    }
+
+    #[inline]
+    fn process_with_lengths(&mut self, input: f32, lengths: &[usize; 4]) -> f32 {
         let mut value = input;
-        for stage in 0..DIFFUSER_STAGE_LENGTHS.len() {
-            let length = DIFFUSER_STAGE_LENGTHS[stage];
+        for stage in 0..lengths.len() {
+            let length = lengths[stage].min(DIFFUSER_MAX_DELAY);
             let gain = DIFFUSER_STAGE_GAINS[stage];
             let cursor = self.cursors[stage];
             let delayed = self.delay_lines[stage][cursor];
@@ -86,6 +97,76 @@ impl AllpassDiffuser {
             value = output;
         }
         value
+    }
+}
+
+/// Lightweight time-domain transient detector for the short Diffuse mode.
+/// It uses an energy-rise threshold and two bounded counters; it adds no block
+/// buffering or look-ahead latency.
+#[derive(Clone, Copy)]
+struct TransientGate {
+    smoothed_energy: f32,
+    hold_blocks: usize,
+    inhibit_blocks: usize,
+    side_gain: f32,
+}
+
+impl TransientGate {
+    fn new() -> Self {
+        Self {
+            smoothed_energy: 0.0,
+            hold_blocks: 0,
+            inhibit_blocks: 0,
+            side_gain: 1.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.smoothed_energy = 0.0;
+        self.hold_blocks = 0;
+        self.inhibit_blocks = 0;
+        self.side_gain = 1.0;
+    }
+
+    /// Returns (mute_side_for_this_block, newly_detected_transient).
+    fn process_block_energy(&mut self, mean_square: f32) -> (bool, bool) {
+        let energy = if mean_square.is_finite() { mean_square.max(0.0) } else { 0.0 };
+        let previous = self.smoothed_energy;
+        let smoothed = 0.4 * energy + 0.6 * previous;
+        self.smoothed_energy = smoothed;
+
+        let transient = energy > TRANSIENT_MIN_RMS * TRANSIENT_MIN_RMS
+            && smoothed > TRANSIENT_ENERGY_RATIO * previous.max(1.0e-9)
+            && self.inhibit_blocks == 0;
+
+        if transient {
+            self.hold_blocks = TRANSIENT_HOLD_BLOCKS;
+            self.inhibit_blocks = TRANSIENT_INHIBIT_BLOCKS;
+            return (true, true);
+        }
+
+        if self.inhibit_blocks > 0 { self.inhibit_blocks -= 1; }
+        if self.hold_blocks > 0 {
+            self.hold_blocks -= 1;
+            return (true, false);
+        }
+        (false, false)
+    }
+
+    /// Smooth side-channel muting and recovery over 0.833–1.667 ms.
+    fn next_side_gain(&mut self, muted: bool) -> f32 {
+        let target = if muted { 0.0 } else { 1.0 };
+        let step = if muted {
+            1.0 / TRANSIENT_BLOCK_SAMPLES as f32
+        } else {
+            1.0 / (TRANSIENT_BLOCK_SAMPLES * 2) as f32
+        };
+        if self.side_gain > target {
+            self.side_gain = (self.side_gain - step).max(target);
+        } else if self.side_gain < target {
+            self.side_gain = (self.side_gain + step).min(target);
+        }
+        self.side_gain
     }
 }
 
@@ -107,6 +188,8 @@ struct OpusFloatDspState {
     diffuse_previous_input: f32,
     diffuse_highpass_state: f32,
     diffuser: AllpassDiffuser,
+    transient_gate: TransientGate,
+    transient_side_input: Vec<f32>,
     diffuse_fade_remaining: usize,
     scratch: Vec<f32>,
 }
@@ -125,6 +208,8 @@ impl OpusFloatDspState {
             diffuse_previous_input: 0.0,
             diffuse_highpass_state: 0.0,
             diffuser: AllpassDiffuser::new(),
+            transient_gate: TransientGate::new(),
+            transient_side_input: Vec::with_capacity(MAX_FRAME_SAMPLES),
             diffuse_fade_remaining: 0,
             scratch: Vec::with_capacity(MAX_FRAME_SAMPLES * 2),
         }
@@ -139,7 +224,9 @@ impl OpusFloatDspState {
         self.diffuse_previous_input = 0.0;
         self.diffuse_highpass_state = 0.0;
         self.diffuser.reset();
-        self.diffuse_fade_remaining = if self.algorithm == 1 { DIFFUSE_MODE_FADE_SAMPLES } else { 0 };
+        self.transient_gate.reset();
+        self.transient_side_input.clear();
+        self.diffuse_fade_remaining = if self.algorithm == 1 || self.algorithm == 2 { DIFFUSE_MODE_FADE_SAMPLES } else { 0 };
     }
 
     fn reset_for(&mut self, encoder: usize, generation: u64, algorithm: i32) {
@@ -150,11 +237,17 @@ impl OpusFloatDspState {
     }
 
     #[inline]
-    fn diffuse_side_sample(&mut self, mid: f32, alpha: f32) -> f32 {
+    fn diffuse_highpass_sample(&mut self, mid: f32, alpha: f32) -> f32 {
         let highpass = mid - self.diffuse_previous_input
             + alpha * self.diffuse_highpass_state;
         self.diffuse_previous_input = mid;
         self.diffuse_highpass_state = highpass;
+        highpass
+    }
+
+    #[inline]
+    fn diffuse_side_sample(&mut self, mid: f32, alpha: f32) -> f32 {
+        let highpass = self.diffuse_highpass_sample(mid, alpha);
         self.diffuser.process(highpass)
     }
 }
@@ -270,6 +363,9 @@ static OPUS_DSP_STATE_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 static OPUS_DSP_STATE_CACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 static OPUS_DSP_ALGORITHM_RESETS: AtomicU64 = AtomicU64::new(0);
 static OPUS_DSP_NONFINITE_RESETS: AtomicU64 = AtomicU64::new(0);
+static TRANSIENT_GUARD_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static TRANSIENT_GUARD_DETECTIONS: AtomicU64 = AtomicU64::new(0);
+static TRANSIENT_GUARD_MUTED_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static HOOK_ERROR: Mutex<String> = Mutex::new(String::new());
 static CREATE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ENCODE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -440,11 +536,11 @@ fn update_config(raw: &str) -> String {
     BITRATE.store(parse_i32(fields.get(6), 256_000).clamp(16_000, 512_000), Ordering::Relaxed);
     COMPLEXITY.store(parse_i32(fields.get(7), 10).clamp(1, 10), Ordering::Relaxed);
     MUSIC_SIGNAL.store(parse_bool(fields[8]), Ordering::Relaxed);
-    STEREO_ALGORITHM.store(parse_i32(fields.get(9), 0).clamp(0, 1), Ordering::Relaxed);
+    STEREO_ALGORITHM.store(parse_i32(fields.get(9), 0).clamp(0, 2), Ordering::Relaxed);
     #[cfg(windows)]
     wasapi::set_force_stereo_mode(ENABLED.load(Ordering::Relaxed) && FORCE_STEREO.load(Ordering::Relaxed));
     wasapi::set_processing_enabled(ENABLED.load(Ordering::Relaxed));
-    format!("Configuration stored. This diagnostic build preserves the original WASAPI microphone capture format even in Force 2-channel mode; stereo send is isolated to the Phoenix/Opus path. Mono-origin capture remains untouched. Mono-to-stereo algorithm {}: 0=Classic 7 ms delay, 1=experimental Diffuse all-pass. Reconnect voice after changing channel mode. Equalizer APO settings are not changed.", STEREO_ALGORITHM.load(Ordering::Relaxed))
+    format!("Configuration stored. This diagnostic build preserves the original WASAPI microphone capture format even in Force 2-channel mode; stereo send is isolated to the Phoenix/Opus path. Mono-origin capture remains untouched. Mono-to-stereo algorithm {}: 0=Classic 7 ms delay, 1=Diffuse all-pass, 2=experimental transient-guarded Diffuse. Reconnect voice after changing channel mode. Equalizer APO settings are not changed.", STEREO_ALGORITHM.load(Ordering::Relaxed))
 }
 
 fn register_encoder(encoder: *mut c_void, source_channels: i32, encoded_channels: i32) {
@@ -802,6 +898,9 @@ pub unsafe extern "C" fn stereostage_reset_session_stats(_arg: *const u8, _len: 
         OPUS_DSP_STATE_CACHE_EVICTIONS.store(0, Ordering::Relaxed);
         OPUS_DSP_ALGORITHM_RESETS.store(0, Ordering::Relaxed);
         OPUS_DSP_NONFINITE_RESETS.store(0, Ordering::Relaxed);
+        TRANSIENT_GUARD_BLOCKS.store(0, Ordering::Relaxed);
+        TRANSIENT_GUARD_DETECTIONS.store(0, Ordering::Relaxed);
+        TRANSIENT_GUARD_MUTED_BLOCKS.store(0, Ordering::Relaxed);
         reset_opus_ctl_stats();
         reply(reply_fn, slot, "Session audio counters reset. Hook readiness and the last negotiated-format snapshot are retained; reconnect to voice for a fresh codec/capture window.");
     }
