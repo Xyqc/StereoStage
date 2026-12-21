@@ -1,34 +1,35 @@
-StereoStage 0.7.3 — maintenance revision
+StereoStage 0.7.6 — receiver-verified width defaults
 ===========================================
 
 Status
 ------
-The preceding 0.7.2 development build was built and tested by the project
-maintainer on Windows x64 against Discord Phoenix 2.0.101989.
+The 0.7.5 diagnostic build was built and tested by the project maintainer
+on Windows x64 against Discord Phoenix 2.0.101989. The 0.7.6 source update
+has not yet been rebuilt; run the Windows build script before installing it.
 
-Observed integration results from receiver-side recordings:
-- With encoder-boundary pseudo-stereo disabled, a remote recording was
-  effectively dual-mono (L/R correlation ~0.9999996; side-to-mid RMS ~-67.5 dB).
-- With encoder-boundary pseudo-stereo enabled, remote recordings contained
-  measurable L/R separation. One 25% width sample measured correlation ~0.9657
-  and side-to-mid RMS ~-17.6 dB. One 50% integrated sample measured correlation
-  ~0.9451 and side-to-mid RMS ~-15.5 dB.
-- Those recordings were not a controlled A/B test and do not establish natural
-  spatial stereo or subjective audio quality.
+Latest 0.7.5 receiver-side width sweep (separate short recordings):
+- 25%: L/R correlation ~0.999996; side-to-mid ~-57.42 dB; correlation with the
+  expected 7 ms / 300 Hz DSP side waveform ~0.011 (effectively dual-mono).
+- 100%: L/R correlation ~0.986033; side-to-mid ~-20.47 dB; expected-side
+  correlation ~0.962; fitted DSP gain ~0.147 (expected 0.16).
+- 200%: L/R correlation ~0.940379; side-to-mid ~-14.39 dB; expected-side
+  correlation ~0.976; fitted DSP gain ~0.304 (expected 0.32).
+- No clipping or non-finite samples were found. These are separate recordings,
+  not a matched A/B or subjective quality test. The 100% result is selected as
+  the default because it provides measurable separation without the stronger
+  side level of 200%; the 25% result remains unexplained.
 
-The 0.7.3 maintenance changes in this branch have not yet been rebuilt on the
-Windows host. Run the build script and repeat receiver-side verification before
-treating this branch as a release.
+The 0.7.6 source changes the width default and keeps the diagnostic WASAPI
+format-preservation path. Rebuild and re-test on the Windows host before treating
+this source revision as a release.
 
 Architecture
 ------------
 1. The Sunbird plugin exposes settings, native status, and a session-statistics
    reset action.
-2. Force 2-channel mode attempts a guarded WASAPI Initialize format substitution
-   only for the configured target capture endpoint, shared mode,
-   AUTOCONVERTPCM, non-RAW client properties, and a 48 kHz mono PCM format.
-   The same IAudioClient must return S_OK for the candidate two-channel PCM16
-   format before the original Initialize call receives it.
+2. The diagnostic 0.7.6 build preserves Phoenix's original WASAPI capture
+   format. The experimental mono-to-stereo Initialize substitution remains
+   disabled because it caused pitch and distortion in the tested microphone path.
 3. The WASAPI GetBuffer hook copies validated stereo PCM16 packets into a
    thread-local owned buffer. It never writes into the borrowed endpoint buffer.
    For mono-origin input, it keeps L/R equal; it does not synthesize side audio.
@@ -55,7 +56,8 @@ Maintenance changes in 0.7.3
 - Add a Reset session statistics action. It resets capture/Initialize and
   Phoenix/Opus activity counters, but leaves hook readiness and the last
   negotiated-format snapshot intact.
-- Set the default stereo width to 25% as a conservative voice starting point.
+- Set the default stereo width to 100%, based on the latest receiver-side
+  width sweep; retain the full 0–200% user adjustment range.
 
 Build and install
 -----------------
@@ -88,7 +90,8 @@ For a fresh test window:
 1. Enable StereoStage and Force 2-channel mode.
 2. Use Reset session statistics.
 3. Reconnect to voice.
-4. Confirm the WASAPI format rewrite and capture counters.
+4. Confirm the original WASAPI capture format is preserved, mono packets
+   pass through unchanged, and Initialize rewrite-applied remains zero.
 5. Confirm a 48 kHz stereo Opus encoder and stereo TOC packets.
 6. Confirm pseudo-stereo packets and distinct L/R input packets while speaking.
 7. Record on a separate receiving client and analyze the actual WAV.
@@ -113,9 +116,8 @@ Limitations
 - The Phoenix signatures and internal object layouts are version-sensitive.
   Re-scan and validate against a new media-core build before relying on hooks
   after Phoenix updates.
-- The WASAPI format substitution is experimental and guarded. If its exact
-  preconditions or same-client format-support query fail, the original format
-  is retained.
+- WASAPI Initialize format substitution is disabled in the diagnostic
+  source; do not re-enable it without a separate controlled compatibility test.
 - This project is not affiliated with or endorsed by Discord.
 
 Recovery
