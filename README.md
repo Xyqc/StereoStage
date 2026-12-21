@@ -4,7 +4,7 @@ StereoStage is an experimental Windows x64 Sunbird plugin for Discord Phoenix. I
 
 StereoStage is **not** a way to recover independent left/right microphone information from a mono microphone. Pseudo-stereo creates controlled left/right differences from a mono source; it is not true stereo capture or spatial microphone recording.
 
-> **Status:** Experimental. Version 0.7.9 has been built and loaded successfully on Windows, with working Phoenix/Opus hooks, stereo TOC packets and Opus control readbacks. The 0.8.0 development branch adds diagnostic-only input-level and payload-size profiling; it has not yet been built or runtime-tested. The ten-test 0.7.9 Rust suite result was not included in the submitted log, and 0.7.6 remains the last version with documented receiver-side WAV validation. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update. Do not treat this as a stable or officially supported Discord feature.
+> **Status:** Version 0.7.9 has been built and loaded successfully on Windows. The 0.8.0 profiling changes and 0.8.1 experimental diffuse all-pass algorithm are on development branches and have not yet been built or runtime-tested. Classic 7 ms delay remains the default and is unchanged. The ten-test 0.7.9 Rust suite result was not included in the submitted log, and 0.7.6 remains the last version with documented receiver-side WAV validation. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update. Do not treat this as a stable or officially supported Discord feature.
 
 ## Current architecture
 
@@ -14,9 +14,9 @@ The current development configuration uses the following path:
 2. **WASAPI format observer** observes the target microphone capture client but preserves Phoenix's original mono format. Diagnostic build 0.7.9 deliberately disables the mono-to-stereo `Initialize` substitution so the Phoenix/Opus send-path experiment can be isolated from Windows capture negotiation.
 3. **WASAPI capture copy path** leaves mono-origin capture packets untouched. For genuine stereo-origin PCM16 capture, it can copy packets into an owned buffer for optional gain, balance, width and linked limiting. It does not write into the borrowed endpoint buffer.
 4. **Phoenix send-path hooks** request stereo send selection and a two-channel Opus encoder in Force 2-channel mode. The resolver targets the embedded Opus implementation in `discord_media_core.dll`; it does not depend on a separate `opus.dll` export.
-5. **Opus-boundary pseudo-stereo fallback** checks the interleaved float PCM immediately before `opus_encode_float`. It only processes encoders whose original `opus_encoder_create` request and actual encoder both specify two channels. If that verified stereo input is effectively dual-mono, it creates a delayed/high-passed side signal in an owned per-thread scratch buffer. If meaningful left/right differences are already present, the input passes through unchanged.
+5. **Opus-boundary pseudo-stereo fallback** checks the interleaved float PCM immediately before `opus_encode_float`. It only processes encoders whose original `opus_encoder_create` request and actual encoder both specify two channels. If that verified stereo input is effectively dual-mono, it creates a side signal using the selected Classic 7 ms delayed/high-passed mode or the experimental Diffuse all-pass mode in an owned per-thread scratch buffer. If meaningful left/right differences are already present, the input passes through unchanged.
 
-The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASAPI capture path does not modify mono-origin input at all. Force 2-channel requests stereo at Phoenix's higher-level encoder wrapper; the low-level Opus create hook preserves the channel count passed by that wrapper. A known native stereo PCM layout is required before the side DSP can read interleaved L/R samples. Keeping mono side synthesis at one boundary avoids cascading two decorrelators.
+The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASAPI capture path does not modify mono-origin input at all. Force 2-channel requests stereo at Phoenix's higher-level encoder wrapper; the low-level Opus create hook preserves the channel count passed by that wrapper. A known native stereo PCM layout is required before the side DSP can read interleaved L/R samples. Classic 7 ms delay remains the default. Diffuse mode applies a 300 Hz one-pole high-pass followed by four serial all-pass sections (149, 211, 263 and 293 samples); a 10 ms fade is applied when this mode starts or is selected. Both modes construct L/R as mid plus/minus side, so their pre-limiter mono average reconstructs the original mid signal. Keeping mono side synthesis at one boundary avoids cascading two decorrelators.
 
 ## Features
 
@@ -26,6 +26,7 @@ The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASA
 - Copy-backed PCM16 capture processing; the borrowed WASAPI endpoint buffer is not modified.
 - Gain, balance, width and linked peak limiting for supported capture processing.
 - Phoenix codec-selection and embedded Opus hooks using structural signature validation.
+- Selectable Classic 7 ms delayed-side and experimental Diffuse all-pass mono-to-stereo synthesis; Classic remains the default.
 - Encoder telemetry for requested/created channel layouts, returned Opus packets, stereo TOC, left/right PCM difference, pseudo-stereo processing and layout-safety bypasses.
 - Checked Opus encoder SET controls with return-code failure masks and readback telemetry for application, bitrate, complexity, VBR, DTX, bandwidth, signal hint and forced channel mode.
 - WASAPI telemetry for initialization format, channel count, capture packets and copy-processing activity.
@@ -81,13 +82,14 @@ For a mono microphone, a conservative voice starting point from the current rece
 | StereoStage | On |
 | Output channel mode | Force 2-channel |
 | Stereo Width | 100% |
+| Mono-to-stereo algorithm | Classic 7 ms delay |
 | Gain | 0 dB |
 | Balance | Center |
 | Limiter | On |
 | WASAPI mono side synthesis | Off in the current source design |
 | Opus-boundary pseudo-stereo | On |
 
-100% is the default because the latest receiver-side test series showed useful, repeatable side-channel recovery at 100% and 200%, while the 25% recording was effectively dual-mono. This is a signal-path starting point, not a subjective quality guarantee. More width can sound phasey, hollow or artificial; check speech intelligibility and mono fold-down with your own setup.
+100% is the default because the latest receiver-side test series showed useful, repeatable side-channel recovery at 100% and 200%, while the 25% recording was effectively dual-mono. This is a signal-path starting point, not a subjective quality guarantee. More width can sound phasey, hollow or artificial; check speech intelligibility and mono fold-down with your own setup. Diffuse all-pass is experimental: it changes the texture of the side signal, not the source information. Use the Classic mode as the compatibility fallback if Diffuse sounds smeared or unnatural.
 
 ## Reading native status
 
@@ -154,7 +156,8 @@ This is a local encoder-output estimate, not the bitrate seen by a remote receiv
 - `Reset session statistics`: clears capture/Initialize and Phoenix/Opus activity counters while retaining hook readiness and the last negotiated-format snapshot. Reconnect to voice after resetting when you want a fresh codec-selection and capture-initialization window.
 - `opusPseudoStereoPackets` / `opusPseudoStereoFrames`: packets and frames modified by the encoder-boundary fallback.
 - `pseudoStereoLayoutBypassCalls`: calls bypassed because the known encoder was created with a mono PCM layout while Force 2-channel was active.
-- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in 0.8.0; the low-level Opus constructor no longer changes its caller's channel count.
+- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in 0.8.1; the low-level Opus constructor no longer changes its caller's channel count.
+- `pseudoStereoAlgorithm`: `0` is Classic 7 ms delay; `1` is experimental Diffuse all-pass. Classic remains the default.
 - `lastInputLrDifferenceRatio`: left/right difference ratio for the most recently observed encode call; it is not a session average and can be zero on a quiet or identical final frame.
 
 Stereo encoder creation and a stereo TOC are local encoder evidence. A receiver-side recording is needed to verify that channel differences survive the voice path and playback. A WAV file being labelled stereo does not, by itself, establish meaningful stereo separation.
@@ -216,7 +219,7 @@ Do not publish personal device identifiers, endpoint GUIDs, local usernames, pri
 
 ## Compatibility and versioning
 
-The source version is `0.8.0`. This revision carries forward the 0.7.7 encoder-layout safety guard, 0.7.8 Opus CTL verification, and 0.7.9 payload-rate metric. It adds input RMS bands, mono-like/real-stereo input classifications, payload packet-size distribution, and explicit telemetry for Phoenix constructors that already receive stereo mode. It does not change the 100% width default, pseudo-stereo DSP, or encoder settings. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
+The source version is `0.8.1`. This revision carries forward the 0.7.7 encoder-layout safety guard, 0.7.8 Opus CTL verification, and 0.7.9/0.8.0 payload and input profiling. It adds an optional Diffuse all-pass side generator while preserving Classic 7 ms delay as the default. The 100% width default, 300 Hz side high-pass, 16% base side coefficient, limiter and encoder settings are unchanged. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
 
 ## License
 
