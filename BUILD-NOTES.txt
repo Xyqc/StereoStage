@@ -17,7 +17,7 @@ built and tested on Windows x64 against Phoenix 2.0.101989.
   request and the registered encoder layout to be stereo (2/2).
 - Add pseudoStereoLayoutBypassCalls telemetry for known mono-layout encoders
   that are left untouched while Force 2-channel is active.
-- Add unit tests for supported Opus channel counts and safe stereo-layout gating.
+- Add two unit tests for supported Opus channel counts and safe stereo-layout gating; expected suite total is six tests.
 - Count WASAPI silent, data-discontinuity and timestamp-error capture flags without
   modifying packet samples.
 
@@ -149,6 +149,8 @@ Key telemetry:
   encoder was created with a mono input layout. This should remain zero in the
   normal Phoenix stereo path previously validated at 0.7.6; a nonzero count
   means a mono-layout encoder was safely left untouched.
+- forcedMonoToStereo: retained for status compatibility and fixed at zero; the
+  low-level Opus constructor no longer changes the caller's channel count.
 
 Limitations
 -----------
