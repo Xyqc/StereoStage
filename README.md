@@ -4,14 +4,14 @@ StereoStage is an experimental Windows x64 Sunbird plugin for Discord Phoenix. I
 
 StereoStage is **not** a way to recover independent left/right microphone information from a mono microphone. Pseudo-stereo creates controlled left/right differences from a mono source; it is not true stereo capture or spatial microphone recording.
 
-> **Status:** Experimental. Version 0.7.7 has been built on Windows x64 and its Phoenix/Opus runtime telemetry was confirmed by the maintainer; 0.7.6 remains the last version with documented receiver-side WAV validation. The 0.7.8 development branch adds checked Opus control calls and encoder-state readbacks, but still requires a Windows build and runtime check. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update. Do not treat this as a stable or officially supported Discord feature.
+> **Status:** Experimental. Version 0.7.9 has now been built and loaded successfully on the maintainer's Windows host. Its runtime log confirms active Phoenix/Opus hooks, stereo TOC packets, successful Opus control readbacks and the new local payload-rate metric. The ten-test Rust suite result was not included in the submitted log, and 0.7.6 remains the last version with documented receiver-side WAV validation. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update. Do not treat this as a stable or officially supported Discord feature.
 
 ## Current architecture
 
 The current development configuration uses the following path:
 
 1. **Sunbird plugin UI** exposes the StereoStage controls and native status.
-2. **WASAPI format observer** observes the target microphone capture client but preserves Phoenix's original mono format. Diagnostic build 0.7.8 deliberately disables the mono-to-stereo `Initialize` substitution so the Phoenix/Opus send-path experiment can be isolated from Windows capture negotiation.
+2. **WASAPI format observer** observes the target microphone capture client but preserves Phoenix's original mono format. Diagnostic build 0.7.9 deliberately disables the mono-to-stereo `Initialize` substitution so the Phoenix/Opus send-path experiment can be isolated from Windows capture negotiation.
 3. **WASAPI capture copy path** leaves mono-origin capture packets untouched. For genuine stereo-origin PCM16 capture, it can copy packets into an owned buffer for optional gain, balance, width and linked limiting. It does not write into the borrowed endpoint buffer.
 4. **Phoenix send-path hooks** request stereo send selection and a two-channel Opus encoder in Force 2-channel mode. The resolver targets the embedded Opus implementation in `discord_media_core.dll`; it does not depend on a separate `opus.dll` export.
 5. **Opus-boundary pseudo-stereo fallback** checks the interleaved float PCM immediately before `opus_encode_float`. It only processes encoders whose original `opus_encoder_create` request and actual encoder both specify two channels. If that verified stereo input is effectively dual-mono, it creates a delayed/high-passed side signal in an owned per-thread scratch buffer. If meaningful left/right differences are already present, the input passes through unchanged.
@@ -22,7 +22,7 @@ The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASA
 
 - Sunbird JavaScript plugin and Rust native module.
 - Explicit Preserve source channels and Force 2-channel modes.
-- WASAPI capture-format observation with source-format preservation in diagnostic build 0.7.8.
+- WASAPI capture-format observation with source-format preservation in diagnostic build 0.7.9.
 - Copy-backed PCM16 capture processing; the borrowed WASAPI endpoint buffer is not modified.
 - Gain, balance, width and linked peak limiting for supported capture processing.
 - Phoenix codec-selection and embedded Opus hooks using structural signature validation.
@@ -94,11 +94,11 @@ For a mono microphone, a conservative voice starting point from the current rece
 ### WASAPI fields
 
 - `initializeStereoRewriteAttempts`: number of guarded rewrite attempts.
-- `initializeStereoSupportHresult`: historical diagnostic field; no format-support rewrite query is made in the current 0.7.8 build.
-- `initializeStereoRewriteApplied`: expected to remain `0` in 0.7.8 because WASAPI format substitution is disabled.
+- `initializeStereoSupportHresult`: historical diagnostic field; no format-support rewrite query is made in the current 0.7.9 build.
+- `initializeStereoRewriteApplied`: expected to remain `0` in 0.7.9 because WASAPI format substitution is disabled.
 - `initializeOriginalChannels`: original Phoenix request; normally `1` for the mono-origin test setup.
-- `initializeSubmittedChannels`: remains the original Phoenix-requested channel count in 0.7.8.
-- `capturePacketChannels`: reports the actual capture packet channel count; mono-origin capture remains mono in 0.7.8.
+- `initializeSubmittedChannels`: remains the original Phoenix-requested channel count in 0.7.9.
+- `capturePacketChannels`: reports the actual capture packet channel count; mono-origin capture remains mono in 0.7.9.
 - `capturePackets` / `stereoCapturePackets`: observed capture activity.
 - `captureSilentPackets`: target capture packets marked silent by WASAPI.
 - `captureDiscontinuityPackets`: target capture packets flagged as discontinuous (Windows reports a packet not correlated with the previous device position).
@@ -121,6 +121,16 @@ The top-level `opusCtl` object reports the most recently initialized 48 kHz voic
 
 These are encoder configuration readbacks, not a measure of the bitrate that every network packet actually uses. Reset session statistics clears the counters and last-encoder diagnostic snapshot.
 
+### Local Opus payload rate
+
+- `opusEncodedPayloadBytes`: sum of returned payload byte lengths greater than two bytes; Opus identifies returns of two bytes or fewer as frames that do not need transmission.
+- `opusInputSamplesPerChannel`: samples per channel represented by successful encode calls in the measurement window.
+- `opusAveragePayloadBitrateBps`: returned payload bytes × 8 divided by the corresponding 48 kHz encoded duration.
+- `opusNoTransmitFrames`: successful encode calls returning two bytes or fewer. The Opus API documents these as frames that do not need to be transmitted.
+- `opusEncodeErrors`: negative return values observed from the hooked encoder.
+
+This is a local encoder-output estimate, not the bitrate seen by a remote receiver. It does not include RTP/UDP/IP overhead, any transport repacketization, or proof that Phoenix sent each returned payload.
+
 ### Phoenix / Opus fields
 
 - `opusCreate48kStereo`: successful creation of 48 kHz two-channel Opus encoders observed by the hook.
@@ -130,10 +140,39 @@ These are encoder configuration readbacks, not a measure of the bitrate that eve
 - `Reset session statistics`: clears capture/Initialize and Phoenix/Opus activity counters while retaining hook readiness and the last negotiated-format snapshot. Reconnect to voice after resetting when you want a fresh codec-selection and capture-initialization window.
 - `opusPseudoStereoPackets` / `opusPseudoStereoFrames`: packets and frames modified by the encoder-boundary fallback.
 - `pseudoStereoLayoutBypassCalls`: calls bypassed because the known encoder was created with a mono PCM layout while Force 2-channel was active.
-- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in 0.7.8; the low-level Opus constructor no longer changes its caller's channel count.
+- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in 0.7.9; the low-level Opus constructor no longer changes its caller's channel count.
 - `lastInputLrDifferenceRatio`: left/right difference ratio for the most recently observed encode call; it is not a session average and can be zero on a quiet or identical final frame.
 
 Stereo encoder creation and a stereo TOC are local encoder evidence. A receiver-side recording is needed to verify that channel differences survive the voice path and playback. A WAV file being labelled stereo does not, by itself, establish meaningful stereo separation.
+
+### 0.7.9 host runtime check
+
+A maintainer-provided 0.7.9 native status log confirms the new binary loaded and the
+following runtime path was active:
+
+- Native version 0.7.9; Phoenix readiness and the WASAPI, encoder-create and
+  float-encode hooks all reported ready.
+- WASAPI remained mono PCM16 at 48 kHz. All 2,697 capture packets passed through
+  the original mono path; format rewrite remained disabled. One capture packet
+  carried the discontinuity flag; none were silent or timestamp-error flagged.
+- Two 48 kHz stereo Opus encoders were observed. Phoenix already passed stereo
+  channel mode to the high-level constructor (`opusEncoderNewStereoRequests: 0`),
+  while the codec-selection hook made two stereo-send writes.
+- All 1,348 returned Opus packets had a stereo TOC. The pseudo-stereo stage
+  processed 264 packets (about 19.6%); no negative encode returns were observed.
+- Opus configuration diagnostics recorded 14 successful SET calls and 16
+  successful GET calls, with zero failures. All eight GETs succeeded
+  (`lastGetSuccessMask: 255`) and all seven requested settings matched
+  (`lastReadbackMatchMask: 127`).
+- The local encoder returned 92,817 payload bytes over 1,294,080 samples per
+  channel, corresponding to about 26.96 seconds at 48 kHz and an average local
+  payload rate of 27,542 bit/s. The last reported packet was 156 bytes. This is
+  Opus output before transport overhead, not Discord network bitrate.
+
+The log demonstrates successful compile/load and runtime smoke validation for
+0.7.9. It does not include the Rust unit-test output or a new receiver-side WAV.
+Keep the DSP unchanged until a receiver recording is compared with the 0.7.6
+baseline under a controlled test.
 
 ## Validation notes
 
@@ -163,7 +202,7 @@ Do not publish personal device identifiers, endpoint GUIDs, local usernames, pri
 
 ## Compatibility and versioning
 
-The source version is `0.7.8`. This revision carries forward the 0.7.7 encoder-layout safety guard and adds checked Opus SET return codes plus GET readbacks. The requested bitrate, complexity, VBR, DTX, bandwidth, signal and channel-mode values are unchanged. The 100% width default and pseudo-stereo DSP are also unchanged. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
+The source version is `0.7.9`. This revision carries forward the 0.7.7 encoder-layout safety guard and 0.7.8 Opus CTL verification. It adds local encoded-payload byte/sample aggregation and an average Opus payload-rate estimate. It does not change the 100% width default, pseudo-stereo DSP, or encoder settings. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
 
 ## License
 
