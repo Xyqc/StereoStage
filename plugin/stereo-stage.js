@@ -147,7 +147,7 @@ function configPayload() {
     String(Math.round((Number(settings.bitrate) || 256) * 1000)),
     String(Math.round(Number(settings.complexity) || 10)),
     settings.musicSignal ? "1" : "0",
-    settings.stereoAlgorithm === "classic" ? "0" : settings.stereoAlgorithm === "diffuse" ? "1" : "2",
+    settings.stereoAlgorithm === "diffuse" ? "1" : settings.stereoAlgorithm === "transient-diffuse" ? "2" : "0",
   ];
   return fields.join("|");
 }
