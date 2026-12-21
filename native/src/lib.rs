@@ -37,6 +37,7 @@ const OPUS_SIGNAL_MUSIC: i32 = 3002;
 const MAX_FRAME_SAMPLES: usize = 5760;
 const ENABLE_OPUS_BOUNDARY_PSEUDO_STEREO: bool = true;
 const ENCODER_SLOTS: usize = 128;
+const OPUS_DSP_STATE_CACHE_SLOTS: usize = 4;
 
 // Final-stage fallback for Phoenix pipelines that accept a stereo encoder but
 // hand it dual-mono PCM after their own voice-processing stage. The owned
@@ -156,9 +157,62 @@ impl OpusFloatDspState {
 }
 
 #[cfg(windows)]
+struct OpusFloatDspStateCache {
+    states: [OpusFloatDspState; OPUS_DSP_STATE_CACHE_SLOTS],
+    last_used: [u64; OPUS_DSP_STATE_CACHE_SLOTS],
+    clock: u64,
+}
+
+#[cfg(windows)]
+impl OpusFloatDspStateCache {
+    fn new() -> Self {
+        Self {
+            states: [
+                OpusFloatDspState::new(),
+                OpusFloatDspState::new(),
+                OpusFloatDspState::new(),
+                OpusFloatDspState::new(),
+            ],
+            last_used: [0; OPUS_DSP_STATE_CACHE_SLOTS],
+            clock: 0,
+        }
+    }
+
+    /// Return (slot, evicted-live-state, cache-hit). Each encode thread keeps
+    /// independent histories for several interleaved Opus encoder instances.
+    fn acquire(&mut self, encoder: usize, algorithm: i32) -> (usize, bool, bool) {
+        self.clock = self.clock.wrapping_add(1);
+        if self.clock == 0 {
+            self.clock = 1;
+            self.last_used.fill(0);
+        }
+
+        if let Some(index) = self.states.iter().position(|state| state.encoder == encoder) {
+            self.last_used[index] = self.clock;
+            return (index, false, true);
+        }
+
+        let index = if let Some(empty) = self.states.iter().position(|state| state.encoder == 0) {
+            empty
+        } else {
+            self.last_used
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, used)| **used)
+                .map(|(index, _)| index)
+                .unwrap_or(0)
+        };
+        let evicted = self.states[index].encoder != 0;
+        self.states[index].reset_for(encoder, algorithm);
+        self.last_used[index] = self.clock;
+        (index, evicted, false)
+    }
+}
+
+#[cfg(windows)]
 thread_local! {
-    static OPUS_FLOAT_DSP_STATE: std::cell::RefCell<OpusFloatDspState> =
-        std::cell::RefCell::new(OpusFloatDspState::new());
+    static OPUS_FLOAT_DSP_STATES: std::cell::RefCell<OpusFloatDspStateCache> =
+        std::cell::RefCell::new(OpusFloatDspStateCache::new());
 }
 
 // This layout mirrors Sunbird's documented crates/runtime/src/native.rs Api v1.
@@ -202,6 +256,10 @@ static ENCODE_HOOKED: AtomicBool = AtomicBool::new(false); // opus_encode_float
 static MONO_ENCODERS: AtomicU64 = AtomicU64::new(0);
 static STEREO_ENCODERS: AtomicU64 = AtomicU64::new(0);
 static PSEUDO_STEREO_LAYOUT_BYPASS_CALLS: AtomicU64 = AtomicU64::new(0);
+static OPUS_DSP_STATE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static OPUS_DSP_STATE_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static OPUS_DSP_STATE_CACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static OPUS_DSP_ALGORITHM_RESETS: AtomicU64 = AtomicU64::new(0);
 static HOOK_ERROR: Mutex<String> = Mutex::new(String::new());
 static CREATE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ENCODE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -707,6 +765,10 @@ pub unsafe extern "C" fn stereostage_reset_session_stats(_arg: *const u8, _len: 
         wasapi::reset_session_stats();
         phoenix::reset_session_stats();
         PSEUDO_STEREO_LAYOUT_BYPASS_CALLS.store(0, Ordering::Relaxed);
+        OPUS_DSP_STATE_CACHE_HITS.store(0, Ordering::Relaxed);
+        OPUS_DSP_STATE_CACHE_MISSES.store(0, Ordering::Relaxed);
+        OPUS_DSP_STATE_CACHE_EVICTIONS.store(0, Ordering::Relaxed);
+        OPUS_DSP_ALGORITHM_RESETS.store(0, Ordering::Relaxed);
         reset_opus_ctl_stats();
         reply(reply_fn, slot, "Session audio counters reset. Hook readiness and the last negotiated-format snapshot are retained; reconnect to voice for a fresh codec/capture window.");
     }
@@ -748,7 +810,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
     let phoenix_status = "{}".to_owned();
     let opus_ctl_status = opus_ctl_status_json();
     let status = format!(
-        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"forceStereoSetting\":{},\"pseudoStereoAlgorithm\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.8.1 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
+        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"opusDspStateCacheSlots\":{},\"opusDspStateCacheHits\":{},\"opusDspStateCacheMisses\":{},\"opusDspStateCacheEvictions\":{},\"opusDspAlgorithmResets\":{},\"forceStereoSetting\":{},\"pseudoStereoAlgorithm\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.8.2 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
         env!("CARGO_PKG_VERSION"),
         cfg.enabled,
         CREATE_HOOKED.load(Ordering::Relaxed),
@@ -757,6 +819,11 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
         MONO_ENCODERS.load(Ordering::Relaxed),
         STEREO_ENCODERS.load(Ordering::Relaxed),
         PSEUDO_STEREO_LAYOUT_BYPASS_CALLS.load(Ordering::Relaxed),
+        OPUS_DSP_STATE_CACHE_SLOTS,
+        OPUS_DSP_STATE_CACHE_HITS.load(Ordering::Relaxed),
+        OPUS_DSP_STATE_CACHE_MISSES.load(Ordering::Relaxed),
+        OPUS_DSP_STATE_CACHE_EVICTIONS.load(Ordering::Relaxed),
+        OPUS_DSP_ALGORITHM_RESETS.load(Ordering::Relaxed),
         cfg.force_stereo,
         cfg.stereo_algorithm,
         DME_HOOKED.load(Ordering::Relaxed),
@@ -935,16 +1002,25 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
         && stereo_layout_safe
         && ENABLE_OPUS_BOUNDARY_PSEUDO_STEREO
     {
-        OPUS_FLOAT_DSP_STATE.with(|cell| {
-            let Ok(mut state) = cell.try_borrow_mut() else {
+        OPUS_FLOAT_DSP_STATES.with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
                 return unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) };
             };
-            if state.encoder != encoder as usize {
-                state.reset_for(encoder as usize, cfg.stereo_algorithm);
-            } else if state.algorithm != cfg.stereo_algorithm {
-                // Switching synthesis modes clears both filter histories and
-                // fades the diffuse side in to avoid a stale-state transient.
+            let (state_index, evicted, hit) = cache.acquire(encoder as usize, cfg.stereo_algorithm);
+            if hit {
+                OPUS_DSP_STATE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                OPUS_DSP_STATE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+            }
+            if evicted {
+                OPUS_DSP_STATE_CACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            let state = &mut cache.states[state_index];
+            if state.algorithm != cfg.stereo_algorithm {
+                // Switching synthesis modes clears only this encoder's filter
+                // history and fades Diffuse back in to avoid a stale transient.
                 state.reset_filter_state(cfg.stereo_algorithm);
+                OPUS_DSP_ALGORITHM_RESETS.fetch_add(1, Ordering::Relaxed);
             }
             let frames = frame_size as usize;
             let mut difference_energy = 0.0f64;
@@ -1050,6 +1126,7 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
                     }
                 } else {
                     state.reset_filter_state(cfg.stereo_algorithm);
+                    OPUS_DSP_ALGORITHM_RESETS.fetch_add(1, Ordering::Relaxed);
                 }
                 unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) }
             }
@@ -1195,6 +1272,38 @@ mod tests {
         assert_eq!(phoenix::payload_size_bucket(128), 3);
         assert_eq!(phoenix::payload_size_bucket(255), 3);
         assert_eq!(phoenix::payload_size_bucket(256), 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opus_dsp_state_cache_preserves_interleaved_encoder_histories_and_evicts_lru() {
+        let mut cache = OpusFloatDspStateCache::new();
+
+        let (first, first_evicted, first_hit) = cache.acquire(0x1000, 0);
+        assert!(!first_evicted && !first_hit);
+        cache.states[first].cursor = 17;
+
+        let (second, second_evicted, second_hit) = cache.acquire(0x2000, 0);
+        assert!(!second_evicted && !second_hit);
+        assert_ne!(first, second);
+        cache.states[second].cursor = 29;
+
+        let (first_again, evicted, hit) = cache.acquire(0x1000, 0);
+        assert_eq!(first_again, first);
+        assert!(!evicted && hit);
+        assert_eq!(cache.states[first_again].cursor, 17);
+
+        let _ = cache.acquire(0x3000, 0);
+        let _ = cache.acquire(0x4000, 0);
+        let (fifth, evicted, hit) = cache.acquire(0x5000, 0);
+        assert!(evicted && !hit);
+        assert_eq!(fifth, second);
+        assert_eq!(cache.states[fifth].encoder, 0x5000);
+
+        let (first_after_eviction, evicted, hit) = cache.acquire(0x1000, 0);
+        assert_eq!(first_after_eviction, first);
+        assert!(!evicted && hit);
+        assert_eq!(cache.states[first_after_eviction].cursor, 17);
     }
 
     #[test]
