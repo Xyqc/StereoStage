@@ -15,7 +15,8 @@ the last version with documented receiver-side WAV validation.
 - Read back eight encoder values with the documented Opus GET CTLs: application,
   bitrate, complexity, VBR, DTX, bandwidth, signal hint and forced channel mode.
 - Expose session-wide SET/GET call and failure counts, last-encoder failure masks,
-  the last failure code/request, encoder channel count and successful readback values.
+  the last failure code/request, requested values, encoder channel count, readbacks
+  and a seven-bit mask showing which requested values matched.
 - Preserve the existing bitrate, complexity, VBR, DTX, bandwidth, signal and
   channel-mode values; this version adds verification rather than retuning audio.
 - Reset Opus CTL counters with Reset session statistics.
