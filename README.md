@@ -11,22 +11,22 @@ StereoStage is **not** a way to recover independent left/right microphone inform
 The current development configuration uses the following path:
 
 1. **Sunbird plugin UI** exposes the StereoStage controls and native status.
-2. **WASAPI format observer** observes the target microphone capture client but preserves Phoenix's original mono format. Diagnostic build 0.7.6 deliberately disables the mono-to-stereo `Initialize` substitution so the Phoenix/Opus send-path experiment can be isolated from Windows capture negotiation.
+2. **WASAPI format observer** observes the target microphone capture client but preserves Phoenix's original mono format. Diagnostic build 0.7.7 deliberately disables the mono-to-stereo `Initialize` substitution so the Phoenix/Opus send-path experiment can be isolated from Windows capture negotiation.
 3. **WASAPI capture copy path** leaves mono-origin capture packets untouched. For genuine stereo-origin PCM16 capture, it can copy packets into an owned buffer for optional gain, balance, width and linked limiting. It does not write into the borrowed endpoint buffer.
 4. **Phoenix send-path hooks** request stereo send selection and a two-channel Opus encoder in Force 2-channel mode. The resolver targets the embedded Opus implementation in `discord_media_core.dll`; it does not depend on a separate `opus.dll` export.
-5. **Opus-boundary pseudo-stereo fallback** checks the interleaved float PCM immediately before `opus_encode_float`. If the encoder is known to be stereo and the input is effectively dual-mono, it creates a low-level delayed/high-passed side signal in an owned per-thread scratch buffer. If meaningful left/right differences are already present, the input passes through unchanged.
+5. **Opus-boundary pseudo-stereo fallback** checks the interleaved float PCM immediately before `opus_encode_float`. It only processes encoders whose original `opus_encoder_create` request and actual encoder both specify two channels. If that verified stereo input is effectively dual-mono, it creates a delayed/high-passed side signal in an owned per-thread scratch buffer. If meaningful left/right differences are already present, the input passes through unchanged.
 
-The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASAPI capture path does not modify mono-origin input at all; it only processes genuine stereo-origin capture. Mono-origin pseudo-stereo is synthesized solely at the Opus encoder boundary. Keeping mono side synthesis at one boundary avoids cascading two decorrelators.
+The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASAPI capture path does not modify mono-origin input at all. Force 2-channel requests stereo at Phoenix's higher-level encoder wrapper; the low-level Opus create hook preserves the channel count passed by that wrapper. A known native stereo PCM layout is required before the side DSP can read interleaved L/R samples. Keeping mono side synthesis at one boundary avoids cascading two decorrelators.
 
 ## Features
 
 - Sunbird JavaScript plugin and Rust native module.
 - Explicit Preserve source channels and Force 2-channel modes.
-- WASAPI capture-format observation with source-format preservation in diagnostic build 0.7.6.
+- WASAPI capture-format observation with source-format preservation in diagnostic build 0.7.7.
 - Copy-backed PCM16 capture processing; the borrowed WASAPI endpoint buffer is not modified.
 - Gain, balance, width and linked peak limiting for supported capture processing.
 - Phoenix codec-selection and embedded Opus hooks using structural signature validation.
-- Encoder telemetry for channel count, returned Opus packets, stereo TOC, left/right PCM difference and pseudo-stereo processing.
+- Encoder telemetry for requested/created channel layouts, returned Opus packets, stereo TOC, left/right PCM difference, pseudo-stereo processing and layout-safety bypasses.
 - WASAPI telemetry for initialization format, channel count, capture packets and copy-processing activity.
 
 ## Requirements
@@ -111,6 +111,8 @@ For a mono microphone, a conservative voice starting point from the current rece
 - `opusDistinctLrPackets`: returned packets whose PCM input had a measurable left/right difference.
 - `Reset session statistics`: clears capture/Initialize and Phoenix/Opus activity counters while retaining hook readiness and the last negotiated-format snapshot. Reconnect to voice after resetting when you want a fresh codec-selection and capture-initialization window.
 - `opusPseudoStereoPackets` / `opusPseudoStereoFrames`: packets and frames modified by the encoder-boundary fallback.
+- `pseudoStereoLayoutBypassCalls`: calls bypassed because the known encoder was created with a mono PCM layout while Force 2-channel was active.
+- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in 0.7.7; the low-level Opus constructor no longer changes its caller's channel count.
 - `lastInputLrDifferenceRatio`: left/right difference ratio for the most recently observed encode call; it is not a session average and can be zero on a quiet or identical final frame.
 
 Stereo encoder creation and a stereo TOC are local encoder evidence. A receiver-side recording is needed to verify that channel differences survive the voice path and playback. A WAV file being labelled stereo does not, by itself, establish meaningful stereo separation.
@@ -130,7 +132,7 @@ The 0.7.5 width sweep and the first 0.7.6 receiver recording used a separate cli
 
 - Pseudo-stereo is synthetic. It cannot reconstruct independent left/right microphone signals that the physical source did not capture.
 - Phoenix hooks rely on internal implementation details and structural signatures. Phoenix updates can change these internals; a signature match is not a guarantee of ABI compatibility.
-- The earlier WASAPI format substitution was experimental. Diagnostic build 0.7.6 disables it and retains the original microphone capture format because Force 2-channel mode caused pitch and distortion problems in testing.
+- The earlier WASAPI format substitution was experimental. Diagnostic build 0.7.7 disables it and retains the original microphone capture format because Force 2-channel mode caused pitch and distortion problems in testing.
 - Shared-mode `AUTOCONVERTPCM` and system audio processing remain part of the Windows capture path. The format rewrite does not change the endpoint's configured mix format, Windows device settings, drivers or Equalizer APO configuration.
 - Stereo TOC and encoder-side telemetry do not prove network delivery or remote playback. Verify with a separate receiving client and an actual recording.
 - The project is not affiliated with, endorsed by, or supported by Discord.
@@ -143,7 +145,7 @@ Do not publish personal device identifiers, endpoint GUIDs, local usernames, pri
 
 ## Compatibility and versioning
 
-The source version is `0.7.6`. This maintenance revision removes unused legacy Int16/destroy-hook code, simplifies the WASAPI owned-copy processor, adds explicit session-counter reset, and sets 100% as the receiver-verified starting width. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
+The source version is `0.7.7`. This revision preserves the 0.7.6 receiver-verified 100% width default and adds encoder-layout safety: only the higher-level Phoenix wrapper requests stereo, the low-level Opus constructor preserves the channel count it receives, and pseudo-stereo requires a verified stereo PCM layout. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
 
 ## License
 
