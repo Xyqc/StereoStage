@@ -251,7 +251,7 @@ fn update_config(raw: &str) -> String {
     #[cfg(windows)]
     wasapi::set_force_stereo_mode(ENABLED.load(Ordering::Relaxed) && FORCE_STEREO.load(Ordering::Relaxed));
     wasapi::set_processing_enabled(ENABLED.load(Ordering::Relaxed));
-    "Configuration stored. Force 2-channel mode may substitute a verified stereo PCM16 format at microphone Initialize. Validated capture copies receive gain, balance and linked limiting; mono-to-stereo synthesis occurs only at the Opus encoder boundary when encoder input is mono-like. Reconnect voice after changing channel mode. Equalizer APO settings are not changed.".to_owned()
+    "Configuration stored. This diagnostic build preserves the original WASAPI microphone capture format even in Force 2-channel mode; stereo send is isolated to the Phoenix/Opus path. Mono-origin capture remains untouched. Reconnect voice after changing channel mode. Equalizer APO settings are not changed.".to_owned()
 }
 
 fn register_encoder(encoder: *mut c_void, source_channels: i32, encoded_channels: i32) {
@@ -475,7 +475,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
     #[cfg(not(windows))]
     let phoenix_status = "{}".to_owned();
     let status = format!(
-        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Force 2-channel mode uses a guarded WASAPI Initialize format substitution and version-checked Phoenix Opus send-path hooks. With Force mode enabled, StereoStage sets Phoenix's stereo-send selection byte and requests the stereo OpusEncoder mode. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{}}}",
+        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.7.5 preserves the original WASAPI capture format. Force 2-channel mode tests only the version-checked Phoenix stereo-send selection and Opus send-path hooks. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{}}}",
         env!("CARGO_PKG_VERSION"),
         cfg.enabled,
         CREATE_HOOKED.load(Ordering::Relaxed),
