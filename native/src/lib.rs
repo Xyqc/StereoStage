@@ -217,7 +217,7 @@ impl OpusFloatDspState {
     }
 
     fn reset_filter_state(&mut self, algorithm: i32) {
-        self.algorithm = algorithm.clamp(0, 1);
+        self.algorithm = algorithm.clamp(0, 2);
         self.delay.fill(0.0);
         self.cursor = 0;
         self.previous_delayed = 0.0;
