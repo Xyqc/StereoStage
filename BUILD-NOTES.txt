@@ -1,11 +1,24 @@
-StereoStage 0.7.7 — Opus encoder-layout safety
-=============================================
+StereoStage 0.7.8 — checked Opus controls and encoder readback
+=============================================================
 
 Status
 ------
-The 0.7.7 source on this branch is a safety-focused change and has not yet been
-built or runtime-tested on the Windows host. The preceding 0.7.6 baseline was
-built and tested on Windows x64 against Phoenix 2.0.101989.
+The 0.7.8 branch stacks on the 0.7.7 encoder-layout safety changes. The 0.7.8
+source has not yet been built or runtime-tested on the Windows host. The maintainer
+built the 0.7.7 branch, passed its six Cargo tests, and confirmed Phoenix/Opus
+runtime telemetry on Windows x64 against Phoenix 2.0.101989. Version 0.7.6 remains
+the last version with documented receiver-side WAV validation.
+
+0.7.8 changes:
+- Check and count the return code from each of the seven existing Opus SET CTLs;
+  continue through remaining controls if any one request is rejected.
+- Read back eight encoder values with the documented Opus GET CTLs: application,
+  bitrate, complexity, VBR, DTX, bandwidth, signal hint and forced channel mode.
+- Expose session-wide SET/GET call and failure counts, last-encoder failure masks,
+  the last failure code/request, encoder channel count and successful readback values.
+- Preserve the existing bitrate, complexity, VBR, DTX, bandwidth, signal and
+  channel-mode values; this version adds verification rather than retuning audio.
+- Reset Opus CTL counters with Reset session statistics.
 
 0.7.7 changes:
 - The low-level opus_encoder_create detour preserves the exact channel count
@@ -53,9 +66,10 @@ Phoenix/Opus hooks were ready with the original mono WASAPI capture format.
 The 0.7.6 baseline sets the width default to 100% and preserves the original
 WASAPI capture format. Its receiver-side captures show repeatable channel
 separation without clipping. Version 0.7.7 keeps those DSP coefficients and adds
-an explicit guard around the PCM channel-layout assumptions. The 0.7.7 source
-still requires Windows build, unit tests, Phoenix runtime telemetry and a new
-receiver-side WAV test before it can be considered validated.
+an explicit guard around the PCM channel-layout assumptions. The maintainer has
+since built 0.7.7 and confirmed its Phoenix/Opus runtime telemetry. Version 0.7.8
+adds CTL diagnostics without changing the 0.7.7 audio settings; it still requires
+a Windows build and runtime check.
 
 Architecture
 ------------
