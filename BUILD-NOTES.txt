@@ -1,14 +1,30 @@
-StereoStage 0.8.1 — optional diffuse all-pass stereo
+StereoStage 0.8.2 — per-encoder Opus DSP state cache
 ====================================================
 
 Status
 ------
-The 0.8.1 branch stacks on 0.8.0 profiling and adds an optional Diffuse all-pass
-side generator. The 0.8.1 source has not yet been built or runtime-tested on Windows.
-Classic 7 ms delay remains the default and is unchanged. The maintainer's 0.7.9
-status log confirmed active Phoenix/Opus hooks and successful Opus CTL readbacks;
-it did not include Cargo test output. Version 0.7.6 remains the last version with
-documented receiver-side WAV validation.
+Version 0.8.1 has been built and runtime-validated by the maintainer on
+Windows/Phoenix 2.0.101989. The combined runtime confirmed two native stereo
+encoders, stereo TOC on every observed packet, active pseudo-stereo processing,
+successful Opus SET/GET readbacks, and zero encode errors. Receiver-side Classic
+and Diffuse WAV recordings were also captured and measured. Classic remains the
+default; Diffuse remains optional because the measured width difference was small.
+
+Version 0.8.2 is a development update and has not yet been built or runtime-tested.
+It changes only the Opus-boundary DSP state management, its telemetry, plugin status
+copy, documentation and the local build script. The original mono WASAPI capture
+format and high-level Phoenix stereo request path remain unchanged.
+
+0.8.2 changes:
+- Replace the single per-thread Opus DSP state with a bounded four-slot LRU cache
+  per encode thread. Each cached encoder retains its own Classic delay or Diffuse
+  all-pass history and scratch buffer when encoder calls are interleaved.
+- Count cache hits, misses, evictions and algorithm-state resets in root native
+  status. Evictions should remain zero in the normal two-encoder Phoenix path.
+- Add a Windows unit test for interleaved encoder history retention and LRU reuse.
+- Make the Windows build script run Cargo tests before building the release DLL.
+- Expected Rust suite total: sixteen tests. Cargo output and 0.8.2 runtime telemetry
+  still need maintainer verification.
 
 0.7.9 runtime smoke check (Windows)
 ------------------------------------
