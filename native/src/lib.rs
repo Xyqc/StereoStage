@@ -544,7 +544,7 @@ fn config() -> Config {
         bitrate: BITRATE.load(Ordering::Relaxed).clamp(16_000, 512_000),
         complexity: COMPLEXITY.load(Ordering::Relaxed).clamp(1, 10),
         music: MUSIC_SIGNAL.load(Ordering::Relaxed),
-        stereo_algorithm: STEREO_ALGORITHM.load(Ordering::Relaxed).clamp(0, 1),
+        stereo_algorithm: STEREO_ALGORITHM.load(Ordering::Relaxed).clamp(0, 2),
     }
 }
 
@@ -980,7 +980,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
     let phoenix_status = "{}".to_owned();
     let opus_ctl_status = opus_ctl_status_json();
     let status = format!(
-        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"opusDspStateCacheSlots\":{},\"opusDspStateCacheHits\":{},\"opusDspStateCacheMisses\":{},\"opusDspStateCacheEvictions\":{},\"opusDspAlgorithmResets\":{},\"opusDspNonfiniteResets\":{},\"forceStereoSetting\":{},\"pseudoStereoAlgorithm\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.8.2 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
+        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"opusDspStateCacheSlots\":{},\"opusDspStateCacheHits\":{},\"opusDspStateCacheMisses\":{},\"opusDspStateCacheEvictions\":{},\"opusDspAlgorithmResets\":{},\"opusDspNonfiniteResets\":{},\"transientGuardBlocks\":{},\"transientGuardDetections\":{},\"transientGuardMutedBlocks\":{},\"forceStereoSetting\":{},\"pseudoStereoAlgorithm\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.8.3 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like. Algorithm 2 uses short all-pass sections and a transient guard that briefly centers sharp onsets.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
         env!("CARGO_PKG_VERSION"),
         cfg.enabled,
         CREATE_HOOKED.load(Ordering::Relaxed),
@@ -995,6 +995,9 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
         OPUS_DSP_STATE_CACHE_EVICTIONS.load(Ordering::Relaxed),
         OPUS_DSP_ALGORITHM_RESETS.load(Ordering::Relaxed),
         OPUS_DSP_NONFINITE_RESETS.load(Ordering::Relaxed),
+        TRANSIENT_GUARD_BLOCKS.load(Ordering::Relaxed),
+        TRANSIENT_GUARD_DETECTIONS.load(Ordering::Relaxed),
+        TRANSIENT_GUARD_MUTED_BLOCKS.load(Ordering::Relaxed),
         cfg.force_stereo,
         cfg.stereo_algorithm,
         DME_HOOKED.load(Ordering::Relaxed),
@@ -1550,15 +1553,51 @@ mod tests {
 
     #[test]
     fn stereo_algorithm_parser_defaults_to_classic_and_clamps() {
-        assert_eq!(parse_i32(None, 0).clamp(0, 1), 0);
+        assert_eq!(parse_i32(None, 0).clamp(0, 2), 0);
         let classic = "0";
         let diffuse = "1";
+        let transient_diffuse = "2";
         let invalid = "not-an-algorithm";
-        let too_high = "2";
-        assert_eq!(parse_i32(Some(&classic), 0).clamp(0, 1), 0);
-        assert_eq!(parse_i32(Some(&diffuse), 0).clamp(0, 1), 1);
-        assert_eq!(parse_i32(Some(&invalid), 0).clamp(0, 1), 0);
-        assert_eq!(parse_i32(Some(&too_high), 0).clamp(0, 1), 1);
+        let too_high = "3";
+        assert_eq!(parse_i32(Some(&classic), 0).clamp(0, 2), 0);
+        assert_eq!(parse_i32(Some(&diffuse), 0).clamp(0, 2), 1);
+        assert_eq!(parse_i32(Some(&transient_diffuse), 0).clamp(0, 2), 2);
+        assert_eq!(parse_i32(Some(&invalid), 0).clamp(0, 2), 0);
+        assert_eq!(parse_i32(Some(&too_high), 0).clamp(0, 2), 2);
+    }
+
+    #[test]
+    fn transient_gate_centers_rising_energy_and_recovers_smoothly() {
+        let mut gate = TransientGate::new();
+        assert_eq!(gate.process_block_energy(0.0), (false, false));
+        assert_eq!(gate.process_block_energy(0.001), (true, true));
+
+        for _ in 0..(TRANSIENT_HOLD_BLOCKS - 1) {
+            assert_eq!(gate.process_block_energy(0.001), (true, false));
+        }
+        assert_eq!(gate.process_block_energy(0.2), (false, false));
+
+        for _ in 0..TRANSIENT_BLOCK_SAMPLES { let _ = gate.next_side_gain(true); }
+        assert!(gate.side_gain <= 1.0e-6);
+        for _ in 0..(TRANSIENT_BLOCK_SAMPLES * 2) { let _ = gate.next_side_gain(false); }
+        assert!((gate.side_gain - 1.0).abs() <= 1.0e-6);
+    }
+
+    #[test]
+    fn transient_diffuser_spreads_impulse_energy_over_a_short_window() {
+        let mut diffuser = AllpassDiffuser::new();
+        let mut total_energy = 0.0f64;
+        let mut early_energy = 0.0f64;
+        for index in 0..5_000 {
+            let input = if index == 0 { 1.0 } else { 0.0 };
+            let output = diffuser.process_with_lengths(input, &TRANSIENT_DIFFUSER_STAGE_LENGTHS);
+            let energy = (output as f64) * (output as f64);
+            total_energy += energy;
+            if index < 500 { early_energy += energy; }
+            assert!(output.is_finite());
+        }
+        assert!((total_energy - 1.0).abs() < 1.0e-4);
+        assert!(early_energy > 0.999, "energy in first 10.4 ms = {early_energy}");
     }
 
 }
