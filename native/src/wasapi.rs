@@ -82,18 +82,32 @@ static CAPTURE_DSP_STEREO_PACKETS: AtomicU64 = AtomicU64::new(0);
 
 static CO_CREATE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ACTIVATE_ASYNC_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static ENUM_AUDIO_ENDPOINTS_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static GET_DEFAULT_ENDPOINT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static GET_DEVICE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static COLLECTION_ITEM_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static DEVICE_ACTIVATE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static CLIENT_INITIALIZE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static CLIENT_MIX_FORMAT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static CLIENT_FORMAT_SUPPORTED_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static CLIENT_GET_SERVICE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static CLIENT2_PROPERTIES_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static CLIENT3_SHARED_INIT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static CAPTURE_GET_BUFFER_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+// COM implementations may expose different vtable method addresses for
+// render and capture clients. Keep one trampoline per unique target instead
+// of treating the first observed implementation as process-wide.
+const VTABLE_HOOK_CAPACITY: usize = 256;
+struct VTableHookRecord {
+    target: AtomicUsize,
+    detour: AtomicUsize,
+    original: AtomicUsize,
+}
+impl VTableHookRecord {
+    const fn new() -> Self {
+        Self {
+            target: AtomicUsize::new(0),
+            detour: AtomicUsize::new(0),
+            original: AtomicUsize::new(0),
+        }
+    }
+}
+static VTABLE_HOOKS: [VTableHookRecord; VTABLE_HOOK_CAPACITY] =
+    [const { VTableHookRecord::new() }; VTABLE_HOOK_CAPACITY];
+static VTABLE_HOOKS_LOCK: Mutex<()> = Mutex::new(());
+
+static CLIENT_INITIALIZE_DETOUR_CALLS: AtomicU64 = AtomicU64::new(0);
+static CLIENT3_SHARED_INIT_DETOUR_CALLS: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_GET_BUFFER_DETOUR_CALLS: AtomicU64 = AtomicU64::new(0);
 
 static CO_CREATE_CALLS: AtomicU64 = AtomicU64::new(0);
 static ASYNC_ACTIVATE_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -220,21 +234,114 @@ fn install_target(
     }
 }
 
-fn install_vtable_method(
-    api: SunbirdApi,
-    object: *mut c_void,
-    slot: usize,
-    detour: *mut c_void,
-    original: &AtomicUsize,
-    installed: &AtomicBool,
-    name: &str,
-) -> bool {
+fn install_vtable_target(api: SunbirdApi, target: *mut c_void, detour: *mut c_void, name: &str) -> bool {
+    if target.is_null() || detour.is_null() { return false; }
+    let target_key = target as usize;
+    let detour_key = detour as usize;
+    let _guard = VTABLE_HOOKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    for record in &VTABLE_HOOKS {
+        let existing_target = record.target.load(Ordering::Acquire);
+        if existing_target == target_key {
+            let existing_detour = record.detour.load(Ordering::Relaxed);
+            if existing_detour == detour_key {
+                return record.original.load(Ordering::Acquire) != 0;
+            }
+            super::log(1, &format!(
+                "StereoStage refused conflicting COM vtable hook for {name}: target 0x{target_key:x} is already assigned to detour 0x{existing_detour:x}."
+            ));
+            return false;
+        }
+    }
+
+    let Some(record) = VTABLE_HOOKS.iter().find(|entry| entry.target.load(Ordering::Acquire) == 0) else {
+        super::log(1, &format!("StereoStage COM vtable hook registry is full; could not install {name}."));
+        return false;
+    };
+
+    // Publish the trampoline slot before patching. Sunbird writes the original
+    // function pointer through this slot as part of installing the detour.
+    record.original.store(0, Ordering::Relaxed);
+    record.detour.store(detour_key, Ordering::Relaxed);
+    record.target.store(target_key, Ordering::Release);
+    let original_slot = &record.original as *const AtomicUsize as *mut *mut c_void;
+    let status = unsafe { (api.hook)(api.context, target, detour, original_slot) };
+    let original_value = record.original.load(Ordering::Acquire);
+    if status == 0 && original_value != 0 {
+        super::log(2, &format!("StereoStage COM vtable hook installed: {name} at 0x{target_key:x}."));
+        true
+    } else {
+        if status == 0 {
+            let rollback = unsafe { (api.unhook)(api.context, target) };
+            super::log(1, &format!("StereoStage hook API supplied no trampoline for {name}; detach status {rollback}."));
+        } else {
+            super::log(1, &format!("StereoStage COM vtable hook failed for {name} (status {status})."));
+        }
+        record.target.store(0, Ordering::Release);
+        record.detour.store(0, Ordering::Relaxed);
+        record.original.store(0, Ordering::Relaxed);
+        false
+    }
+}
+
+fn install_vtable_method(api: SunbirdApi, object: *mut c_void, slot: usize, detour: *mut c_void, installed: &AtomicBool, name: &str) -> bool {
     let target = unsafe { vtable_method(object, slot) };
-    install_target(api, target, detour, original, installed, name)
+    let success = install_vtable_target(api, target, detour, name);
+    if success { installed.store(true, Ordering::Release); }
+    success
+}
+
+fn resolve_vtable_original(this: *mut c_void, slot: usize, detour: *const ()) -> usize {
+    let target = unsafe { vtable_method(this, slot) } as usize;
+    if target == 0 { return 0; }
+    let detour_key = detour as usize;
+    for record in &VTABLE_HOOKS {
+        if record.target.load(Ordering::Acquire) == target
+            && record.detour.load(Ordering::Relaxed) == detour_key {
+            return record.original.load(Ordering::Acquire);
+        }
+    }
+    0
+}
+
+fn vtable_hook_target_count(detour: *const ()) -> usize {
+    let detour_key = detour as usize;
+    VTABLE_HOOKS.iter().filter(|record|
+        record.target.load(Ordering::Acquire) != 0
+            && record.detour.load(Ordering::Relaxed) == detour_key
+    ).count()
 }
 
 pub(crate) fn set_api(api: SunbirdApi) {
-    *API.lock().unwrap_or_else(|e| e.into_inner()) = Some(api);
+    let mut api_slot = API.lock().unwrap_or_else(|e| e.into_inner());
+    if api_slot.is_none() {
+        // A new native generation starts only after Sunbird has completed the
+        // previous generation's detach pass. It is then safe to discard the
+        // old per-target trampoline table and re-arm installation state.
+        for record in &VTABLE_HOOKS {
+            record.target.store(0, Ordering::Release);
+            record.detour.store(0, Ordering::Relaxed);
+            record.original.store(0, Ordering::Relaxed);
+        }
+        CO_CREATE_HOOKED.store(false, Ordering::Release);
+        ACTIVATE_ASYNC_HOOKED.store(false, Ordering::Release);
+        ENUM_HOOKED.store(false, Ordering::Release);
+        ENUM_AUDIO_HOOKED.store(false, Ordering::Release);
+        ENUM_DEFAULT_HOOKED.store(false, Ordering::Release);
+        ENUM_GET_DEVICE_HOOKED.store(false, Ordering::Release);
+        COLLECTION_ITEM_HOOKED.store(false, Ordering::Release);
+        DEVICE_ACTIVATE_HOOKED.store(false, Ordering::Release);
+        CLIENT_INITIALIZE_HOOKED.store(false, Ordering::Release);
+        CLIENT_MIX_FORMAT_HOOKED.store(false, Ordering::Release);
+        CLIENT_FORMAT_SUPPORTED_HOOKED.store(false, Ordering::Release);
+        CLIENT_GET_SERVICE_HOOKED.store(false, Ordering::Release);
+        CLIENT2_PROPERTIES_HOOKED.store(false, Ordering::Release);
+        CLIENT3_SHARED_INIT_HOOKED.store(false, Ordering::Release);
+        CAPTURE_GET_BUFFER_HOOKED.store(false, Ordering::Release);
+        CO_CREATE_ORIGINAL.store(0, Ordering::Release);
+        ACTIVATE_ASYNC_ORIGINAL.store(0, Ordering::Release);
+    }
+    *api_slot = Some(api);
 }
 
 pub(crate) fn try_install(api: SunbirdApi) {
@@ -349,6 +456,9 @@ pub(crate) fn reset_session_stats() {
     CAPTURE_DSP_MONO_PACKETS.store(0, Ordering::Relaxed);
     CAPTURE_DSP_STEREO_PACKETS.store(0, Ordering::Relaxed);
     CLIENT_INIT_CALLS.store(0, Ordering::Relaxed);
+    CLIENT_INITIALIZE_DETOUR_CALLS.store(0, Ordering::Relaxed);
+    CLIENT3_SHARED_INIT_DETOUR_CALLS.store(0, Ordering::Relaxed);
+    CAPTURE_GET_BUFFER_DETOUR_CALLS.store(0, Ordering::Relaxed);
     CAPTURE_PACKETS.store(0, Ordering::Relaxed);
     LAST_CAPTURE_FRAMES.store(0, Ordering::Relaxed);
     LAST_CAPTURE_FLAGS.store(0, Ordering::Relaxed);
@@ -370,7 +480,7 @@ pub(crate) fn status_json() -> String {
     let activation_iid = json_escape(&snapshot.last_activation_iid);
     let rewrite_reason = json_escape(&snapshot.stereo_rewrite_reason);
     format!(
-        "{{\"coCreateHook\":{},\"activateAudioInterfaceAsyncHook\":{},\"enumeratorHook\":{},\"deviceActivateHook\":{},\"audioClientInitializeHook\":{},\"audioClientMixFormatHook\":{},\"audioClientIsFormatSupportedHook\":{},\"audioClientGetServiceHook\":{},\"audioClient2SetClientPropertiesHook\":{},\"audioClient3SharedInitHook\":{},\"captureGetBufferHook\":{},\"coCreateCalls\":{},\"asyncActivateCalls\":{},\"enumeratorCalls\":{},\"deviceActivations\":{},\"captureDeviceActivations\":{},\"renderDeviceActivations\":{},\"initializeCalls\":{},\"capturePackets\":{},\"lastCaptureFrames\":{},\"lastCaptureFlags\":{},\"endpointId\":\"{}\",\"dataFlow\":\"{}\",\"shareMode\":\"{}\",\"streamFlags\":\"0x{:08x}\",\"autoConvertPcm\":{},\"formatTag\":{},\"channels\":{},\"sampleRate\":{},\"bitsPerSample\":{},\"blockAlign\":{},\"avgBytesPerSec\":{},\"channelMask\":\"0x{:08x}\",\"clientOptions\":{},\"audioCategory\":{},\"rawProcessing\":\"{}\",\"initializeHresult\":{},\"mixChannels\":{},\"mixSampleRate\":{},\"formatQueryChannels\":{},\"formatQueryShareMode\":\"{}\",\"formatQueryHresult\":{},\"activationPath\":\"{}\",\"activationIid\":\"{}\",\"forceStereoModeEnabled\":{},\"initializeStereoRewriteAttempts\":{},\"initializeStereoRewriteApplied\":{},\"initializeStereoSupportHresult\":{},\"initializeOriginalChannels\":{},\"initializeSubmittedChannels\":{},\"capturePacketChannels\":{},\"stereoCapturePackets\":{},\"captureDspActive\":{},\"captureDspUsesCopy\":true,\"captureDspPackets\":{},\"captureDspFrames\":{},\"captureDspMonoPackets\":{},\"captureDspStereoPackets\":{},\"stereoRewriteReason\":\"{}\"}}",
+        "{{\"coCreateHook\":{},\"activateAudioInterfaceAsyncHook\":{},\"enumeratorHook\":{},\"deviceActivateHook\":{},\"audioClientInitializeHook\":{},\"audioClientMixFormatHook\":{},\"audioClientIsFormatSupportedHook\":{},\"audioClientGetServiceHook\":{},\"audioClient2SetClientPropertiesHook\":{},\"audioClient3SharedInitHook\":{},\"captureGetBufferHook\":{},\"coCreateCalls\":{},\"asyncActivateCalls\":{},\"enumeratorCalls\":{},\"deviceActivations\":{},\"captureDeviceActivations\":{},\"renderDeviceActivations\":{},\"initializeCalls\":{},\"initializeDetourCalls\":{},\"initializeHookTargets\":{},\"initializeSharedDetourCalls\":{},\"initializeSharedHookTargets\":{},\"captureGetBufferDetourCalls\":{},\"captureGetBufferHookTargets\":{},\"capturePackets\":{},\"lastCaptureFrames\":{},\"lastCaptureFlags\":{},\"endpointId\":\"{}\",\"dataFlow\":\"{}\",\"shareMode\":\"{}\",\"streamFlags\":\"0x{:08x}\",\"autoConvertPcm\":{},\"formatTag\":{},\"channels\":{},\"sampleRate\":{},\"bitsPerSample\":{},\"blockAlign\":{},\"avgBytesPerSec\":{},\"channelMask\":\"0x{:08x}\",\"clientOptions\":{},\"audioCategory\":{},\"rawProcessing\":\"{}\",\"initializeHresult\":{},\"mixChannels\":{},\"mixSampleRate\":{},\"formatQueryChannels\":{},\"formatQueryShareMode\":\"{}\",\"formatQueryHresult\":{},\"activationPath\":\"{}\",\"activationIid\":\"{}\",\"forceStereoModeEnabled\":{},\"initializeStereoRewriteAttempts\":{},\"initializeStereoRewriteApplied\":{},\"initializeStereoSupportHresult\":{},\"initializeOriginalChannels\":{},\"initializeSubmittedChannels\":{},\"capturePacketChannels\":{},\"stereoCapturePackets\":{},\"captureDspActive\":{},\"captureDspUsesCopy\":true,\"captureDspPackets\":{},\"captureDspFrames\":{},\"captureDspMonoPackets\":{},\"captureDspStereoPackets\":{},\"stereoRewriteReason\":\"{}\"}}",
         CO_CREATE_HOOKED.load(Ordering::Relaxed),
         ACTIVATE_ASYNC_HOOKED.load(Ordering::Relaxed),
         ENUM_HOOKED.load(Ordering::Relaxed),
@@ -389,6 +499,12 @@ pub(crate) fn status_json() -> String {
         CAPTURE_DEVICE_ACTIVATIONS.load(Ordering::Relaxed),
         RENDER_DEVICE_ACTIVATIONS.load(Ordering::Relaxed),
         CLIENT_INIT_CALLS.load(Ordering::Relaxed),
+        CLIENT_INITIALIZE_DETOUR_CALLS.load(Ordering::Relaxed),
+        vtable_hook_target_count(audio_client_initialize_detour as *const ()),
+        CLIENT3_SHARED_INIT_DETOUR_CALLS.load(Ordering::Relaxed),
+        vtable_hook_target_count(audio_client3_initialize_shared_detour as *const ()),
+        CAPTURE_GET_BUFFER_DETOUR_CALLS.load(Ordering::Relaxed),
+        vtable_hook_target_count(capture_get_buffer_detour as *const ()),
         CAPTURE_PACKETS.load(Ordering::Relaxed),
         LAST_CAPTURE_FRAMES.load(Ordering::Relaxed),
         LAST_CAPTURE_FLAGS.load(Ordering::Relaxed),
@@ -494,7 +610,7 @@ unsafe fn make_stereo_pcm16_variant(format: *const c_void) -> Option<[u8; 40]> {
 
 #[cfg(windows)]
 unsafe fn query_stereo_format_support(client: *mut c_void, candidate: *const c_void) -> i32 {
-    let original_ptr = CLIENT_FORMAT_SUPPORTED_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(client, 7, audio_client_is_format_supported_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
     let original: AudioClientIsFormatSupportedFn = unsafe { transmute(original_ptr) };
     let mut closest: *mut c_void = ptr::null_mut();
@@ -583,53 +699,48 @@ unsafe fn release_interface(object: *mut c_void) {
 #[cfg(windows)]
 fn install_enumerator_hooks(api: SunbirdApi, enumerator: *mut c_void) {
     if enumerator.is_null() { return; }
-    let enum_target = unsafe { vtable_method(enumerator, 3) };
-    let default_target = unsafe { vtable_method(enumerator, 4) };
-    let device_target = unsafe { vtable_method(enumerator, 5) };
-    let a = install_target(api, enum_target, enum_audio_endpoints_detour as *const () as *mut c_void, &ENUM_AUDIO_ENDPOINTS_ORIGINAL, &ENUM_AUDIO_HOOKED, "IMMDeviceEnumerator::EnumAudioEndpoints");
-    let b = install_target(api, default_target, get_default_audio_endpoint_detour as *const () as *mut c_void, &GET_DEFAULT_ENDPOINT_ORIGINAL, &ENUM_DEFAULT_HOOKED, "IMMDeviceEnumerator::GetDefaultAudioEndpoint");
-    let c = install_target(api, device_target, get_device_detour as *const () as *mut c_void, &GET_DEVICE_ORIGINAL, &ENUM_GET_DEVICE_HOOKED, "IMMDeviceEnumerator::GetDevice");
+    let a = install_vtable_method(api, enumerator, 3, enum_audio_endpoints_detour as *const () as *mut c_void, &ENUM_AUDIO_HOOKED, "IMMDeviceEnumerator::EnumAudioEndpoints");
+    let b = install_vtable_method(api, enumerator, 4, get_default_audio_endpoint_detour as *const () as *mut c_void, &ENUM_DEFAULT_HOOKED, "IMMDeviceEnumerator::GetDefaultAudioEndpoint");
+    let c = install_vtable_method(api, enumerator, 5, get_device_detour as *const () as *mut c_void, &ENUM_GET_DEVICE_HOOKED, "IMMDeviceEnumerator::GetDevice");
     ENUM_HOOKED.store(a || b || c, Ordering::Release);
 }
 
 #[cfg(windows)]
 fn install_collection_hook(api: SunbirdApi, collection: *mut c_void) {
-    let target = unsafe { vtable_method(collection, 4) };
-    let _ = install_target(api, target, collection_item_detour as *const () as *mut c_void, &COLLECTION_ITEM_ORIGINAL, &COLLECTION_ITEM_HOOKED, "IMMDeviceCollection::Item");
+    let _ = install_vtable_method(api, collection, 4, collection_item_detour as *const () as *mut c_void, &COLLECTION_ITEM_HOOKED, "IMMDeviceCollection::Item");
 }
 
 #[cfg(windows)]
 fn install_device_hook(api: SunbirdApi, device: *mut c_void) {
-    let target = unsafe { vtable_method(device, 3) };
-    let _ = install_target(api, target, device_activate_detour as *const () as *mut c_void, &DEVICE_ACTIVATE_ORIGINAL, &DEVICE_ACTIVATE_HOOKED, "IMMDevice::Activate");
+    let _ = install_vtable_method(api, device, 3, device_activate_detour as *const () as *mut c_void, &DEVICE_ACTIVATE_HOOKED, "IMMDevice::Activate");
 }
 
 #[cfg(windows)]
 fn install_audio_client_hooks(api: SunbirdApi, client: *mut c_void, context: DeviceContext) {
     if client.is_null() { return; }
     remember_device(client, context.clone());
-    let _ = install_vtable_method(api, client, 3, audio_client_initialize_detour as *const () as *mut c_void, &CLIENT_INITIALIZE_ORIGINAL, &CLIENT_INITIALIZE_HOOKED, "IAudioClient::Initialize");
-    let _ = install_vtable_method(api, client, 7, audio_client_is_format_supported_detour as *const () as *mut c_void, &CLIENT_FORMAT_SUPPORTED_ORIGINAL, &CLIENT_FORMAT_SUPPORTED_HOOKED, "IAudioClient::IsFormatSupported");
-    let _ = install_vtable_method(api, client, 8, audio_client_get_mix_format_detour as *const () as *mut c_void, &CLIENT_MIX_FORMAT_ORIGINAL, &CLIENT_MIX_FORMAT_HOOKED, "IAudioClient::GetMixFormat");
-    let _ = install_vtable_method(api, client, 14, audio_client_get_service_detour as *const () as *mut c_void, &CLIENT_GET_SERVICE_ORIGINAL, &CLIENT_GET_SERVICE_HOOKED, "IAudioClient::GetService");
+    let _ = install_vtable_method(api, client, 3, audio_client_initialize_detour as *const () as *mut c_void, &CLIENT_INITIALIZE_HOOKED, "IAudioClient::Initialize");
+    let _ = install_vtable_method(api, client, 7, audio_client_is_format_supported_detour as *const () as *mut c_void, &CLIENT_FORMAT_SUPPORTED_HOOKED, "IAudioClient::IsFormatSupported");
+    let _ = install_vtable_method(api, client, 8, audio_client_get_mix_format_detour as *const () as *mut c_void, &CLIENT_MIX_FORMAT_HOOKED, "IAudioClient::GetMixFormat");
+    let _ = install_vtable_method(api, client, 14, audio_client_get_service_detour as *const () as *mut c_void, &CLIENT_GET_SERVICE_HOOKED, "IAudioClient::GetService");
 
     let client2 = unsafe { query_interface(client, &IID_IAUDIO_CLIENT2) };
     if !client2.is_null() {
         remember_device(client2, context.clone());
-        let _ = install_vtable_method(api, client2, 16, audio_client2_set_properties_detour as *const () as *mut c_void, &CLIENT2_PROPERTIES_ORIGINAL, &CLIENT2_PROPERTIES_HOOKED, "IAudioClient2::SetClientProperties");
+        let _ = install_vtable_method(api, client2, 16, audio_client2_set_properties_detour as *const () as *mut c_void, &CLIENT2_PROPERTIES_HOOKED, "IAudioClient2::SetClientProperties");
         unsafe { release_interface(client2); }
     }
     let client3 = unsafe { query_interface(client, &IID_IAUDIO_CLIENT3) };
     if !client3.is_null() {
         remember_device(client3, context);
-        let _ = install_vtable_method(api, client3, 20, audio_client3_initialize_shared_detour as *const () as *mut c_void, &CLIENT3_SHARED_INIT_ORIGINAL, &CLIENT3_SHARED_INIT_HOOKED, "IAudioClient3::InitializeSharedAudioStream");
+        let _ = install_vtable_method(api, client3, 20, audio_client3_initialize_shared_detour as *const () as *mut c_void, &CLIENT3_SHARED_INIT_HOOKED, "IAudioClient3::InitializeSharedAudioStream");
         unsafe { release_interface(client3); }
     }
 }
 
 #[cfg(windows)]
 fn install_capture_client_hook(api: SunbirdApi, capture_client: *mut c_void) {
-    let _ = install_vtable_method(api, capture_client, 3, capture_get_buffer_detour as *const () as *mut c_void, &CAPTURE_GET_BUFFER_ORIGINAL, &CAPTURE_GET_BUFFER_HOOKED, "IAudioCaptureClient::GetBuffer");
+    let _ = install_vtable_method(api, capture_client, 3, capture_get_buffer_detour as *const () as *mut c_void, &CAPTURE_GET_BUFFER_HOOKED, "IAudioCaptureClient::GetBuffer");
 }
 
 #[cfg(windows)]
@@ -654,7 +765,7 @@ unsafe extern "system" fn cocreate_instance_detour(clsid: *const c_void, outer: 
 type EnumAudioEndpointsFn = unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn enum_audio_endpoints_detour(this: *mut c_void, flow: i32, state_mask: u32, output: *mut *mut c_void) -> i32 {
-    let original_ptr = ENUM_AUDIO_ENDPOINTS_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 3, enum_audio_endpoints_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
     let original: EnumAudioEndpointsFn = unsafe { transmute(original_ptr) };
     let hr = unsafe { original(this, flow, state_mask, output) };
@@ -670,7 +781,7 @@ unsafe extern "system" fn enum_audio_endpoints_detour(this: *mut c_void, flow: i
 type GetDefaultEndpointFn = unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn get_default_audio_endpoint_detour(this: *mut c_void, flow: i32, role: i32, output: *mut *mut c_void) -> i32 {
-    let original_ptr = GET_DEFAULT_ENDPOINT_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 4, get_default_audio_endpoint_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
     let original: GetDefaultEndpointFn = unsafe { transmute(original_ptr) };
     let hr = unsafe { original(this, flow, role, output) };
@@ -686,7 +797,7 @@ unsafe extern "system" fn get_default_audio_endpoint_detour(this: *mut c_void, f
 type GetDeviceFn = unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn get_device_detour(this: *mut c_void, id: *const u16, output: *mut *mut c_void) -> i32 {
-    let original_ptr = GET_DEVICE_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 5, get_device_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
     let original: GetDeviceFn = unsafe { transmute(original_ptr) };
     let hr = unsafe { original(this, id, output) };
@@ -702,7 +813,7 @@ unsafe extern "system" fn get_device_detour(this: *mut c_void, id: *const u16, o
 type CollectionItemFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn collection_item_detour(this: *mut c_void, index: u32, output: *mut *mut c_void) -> i32 {
-    let original_ptr = COLLECTION_ITEM_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 4, collection_item_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
     let original: CollectionItemFn = unsafe { transmute(original_ptr) };
     let hr = unsafe { original(this, index, output) };
@@ -718,7 +829,7 @@ unsafe extern "system" fn collection_item_detour(this: *mut c_void, index: u32, 
 type DeviceActivateFn = unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut c_void, *mut *mut c_void) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn device_activate_detour(this: *mut c_void, iid: *const c_void, clsctx: u32, params: *mut c_void, output: *mut *mut c_void) -> i32 {
-    let original_ptr = DEVICE_ACTIVATE_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 3, device_activate_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
     let original: DeviceActivateFn = unsafe { transmute(original_ptr) };
     let hr = unsafe { original(this, iid, clsctx, params, output) };
@@ -753,8 +864,9 @@ unsafe extern "system" fn device_activate_detour(this: *mut c_void, iid: *const 
 type AudioClientInitializeFn = unsafe extern "system" fn(*mut c_void, u32, u32, i64, i64, *const c_void, *const c_void) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn audio_client_initialize_detour(this: *mut c_void, share_mode: u32, stream_flags: u32, buffer_duration: i64, periodicity: i64, format: *const c_void, session_guid: *const c_void) -> i32 {
-    let original_ptr = CLIENT_INITIALIZE_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 3, audio_client_initialize_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
+    CLIENT_INITIALIZE_DETOUR_CALLS.fetch_add(1, Ordering::Relaxed);
     let original: AudioClientInitializeFn = unsafe { transmute(original_ptr) };
     let original_fmt = unsafe { read_format(format) };
     let context = client_context(this);
@@ -845,7 +957,7 @@ unsafe extern "system" fn audio_client_initialize_detour(this: *mut c_void, shar
 type AudioClientGetMixFormatFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn audio_client_get_mix_format_detour(this: *mut c_void, output: *mut *mut c_void) -> i32 {
-    let original_ptr = CLIENT_MIX_FORMAT_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 8, audio_client_get_mix_format_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
     let original: AudioClientGetMixFormatFn = unsafe { transmute(original_ptr) };
     let hr = unsafe { original(this, output) };
@@ -868,7 +980,7 @@ unsafe extern "system" fn audio_client_get_mix_format_detour(this: *mut c_void, 
 type AudioClientIsFormatSupportedFn = unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn audio_client_is_format_supported_detour(this: *mut c_void, share_mode: u32, format: *const c_void, closest: *mut *mut c_void) -> i32 {
-    let original_ptr = CLIENT_FORMAT_SUPPORTED_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 7, audio_client_is_format_supported_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
     let original: AudioClientIsFormatSupportedFn = unsafe { transmute(original_ptr) };
     let fmt = unsafe { read_format(format) };
@@ -887,7 +999,7 @@ unsafe extern "system" fn audio_client_is_format_supported_detour(this: *mut c_v
 type AudioClientGetServiceFn = unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn audio_client_get_service_detour(this: *mut c_void, iid: *const c_void, output: *mut *mut c_void) -> i32 {
-    let original_ptr = CLIENT_GET_SERVICE_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 14, audio_client_get_service_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
     let original: AudioClientGetServiceFn = unsafe { transmute(original_ptr) };
     let hr = unsafe { original(this, iid, output) };
@@ -914,7 +1026,7 @@ struct AudioClientProperties {
 type AudioClientSetPropertiesFn = unsafe extern "system" fn(*mut c_void, *const AudioClientProperties) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn audio_client2_set_properties_detour(this: *mut c_void, properties: *const AudioClientProperties) -> i32 {
-    let original_ptr = CLIENT2_PROPERTIES_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 16, audio_client2_set_properties_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
     let original: AudioClientSetPropertiesFn = unsafe { transmute(original_ptr) };
     let (options, category) = if properties.is_null() { (-1, -1) } else {
@@ -938,8 +1050,9 @@ unsafe extern "system" fn audio_client2_set_properties_detour(this: *mut c_void,
 type AudioClient3InitializeSharedFn = unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void, *const c_void) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn audio_client3_initialize_shared_detour(this: *mut c_void, flags: u32, period_frames: u32, format: *const c_void, session_guid: *const c_void) -> i32 {
-    let original_ptr = CLIENT3_SHARED_INIT_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 20, audio_client3_initialize_shared_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
+    CLIENT3_SHARED_INIT_DETOUR_CALLS.fetch_add(1, Ordering::Relaxed);
     let original: AudioClient3InitializeSharedFn = unsafe { transmute(original_ptr) };
     let fmt = unsafe { read_format(format) };
     let context = client_context(this);
@@ -1062,8 +1175,9 @@ unsafe fn process_capture_pcm16_copy(
 type CaptureGetBufferFn = unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32, *mut u64, *mut u64) -> i32;
 #[cfg(windows)]
 unsafe extern "system" fn capture_get_buffer_detour(this: *mut c_void, data: *mut *mut u8, frames: *mut u32, flags: *mut u32, device_position: *mut u64, qpc_position: *mut u64) -> i32 {
-    let original_ptr = CAPTURE_GET_BUFFER_ORIGINAL.load(Ordering::Acquire);
+    let original_ptr = resolve_vtable_original(this, 3, capture_get_buffer_detour as *const ());
     if original_ptr == 0 { return -2147467261; }
+    CAPTURE_GET_BUFFER_DETOUR_CALLS.fetch_add(1, Ordering::Relaxed);
     let original: CaptureGetBufferFn = unsafe { transmute(original_ptr) };
     let hr = unsafe { original(this, data, frames, flags, device_position, qpc_position) };
     if hr >= 0 {
