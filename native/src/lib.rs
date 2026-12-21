@@ -934,7 +934,6 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
         && frame_size > 0 && (frame_size as usize) <= MAX_FRAME_SAMPLES
         && stereo_layout_safe
         && ENABLE_OPUS_BOUNDARY_PSEUDO_STEREO
-        && cfg.width > 0.0
     {
         OPUS_FLOAT_DSP_STATE.with(|cell| {
             let Ok(mut state) = cell.try_borrow_mut() else {
@@ -972,7 +971,7 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
             // A low threshold avoids touching real stereo while also catching
             // exactly duplicated channels and tiny numerical differences.
             let mono_like = all_samples_finite && difference_ratio < 0.002;
-            if mono_like && signal_rms > 1.0e-4 {
+            if mono_like && signal_rms > 1.0e-4 && cfg.width > 0.0 {
                 let sample_count = frames * 2;
                 if state.scratch.len() < sample_count { state.scratch.resize(sample_count, 0.0); }
                 let alpha = (-2.0 * std::f32::consts::PI * 300.0 / 48_000.0).exp();
@@ -1029,21 +1028,28 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
                 // already-stereo frames, but always pass those PCM frames to
                 // Opus byte-for-byte unchanged. Reset after non-finite input
                 // so bad samples cannot poison recursive all-pass state.
-                if cfg.stereo_algorithm == 1 {
-                    if all_samples_finite {
-                        let alpha = (-2.0 * std::f32::consts::PI * 300.0 / 48_000.0).exp();
-                        for frame in 0..frames {
-                            let left = unsafe { *pcm.add(frame * 2) };
-                            let right = unsafe { *pcm.add(frame * 2 + 1) };
-                            let mid = (left + right) * 0.5;
+                if all_samples_finite {
+                    let alpha = (-2.0 * std::f32::consts::PI * 300.0 / 48_000.0).exp();
+                    for frame in 0..frames {
+                        let left = unsafe { *pcm.add(frame * 2) };
+                        let right = unsafe { *pcm.add(frame * 2 + 1) };
+                        let mid = (left + right) * 0.5;
+                        if cfg.stereo_algorithm == 1 {
                             let _ = state.diffuse_side_sample(mid, alpha);
+                        } else {
+                            // Keep the Classic delay/high-pass history aligned too.
+                            let cursor = state.cursor;
+                            let delayed = state.delay[cursor];
+                            state.delay[cursor] = mid;
+                            state.cursor += 1;
+                            if state.cursor >= OPUS_PSEUDO_DELAY_FRAMES { state.cursor = 0; }
+                            let highpass = delayed - state.previous_delayed + alpha * state.highpass_state;
+                            state.previous_delayed = delayed;
+                            state.highpass_state = highpass;
                         }
-                    } else {
-                        state.diffuser.reset();
-                        state.diffuse_previous_input = 0.0;
-                        state.diffuse_highpass_state = 0.0;
-                        state.diffuse_fade_remaining = DIFFUSE_MODE_FADE_SAMPLES;
                     }
+                } else {
+                    state.reset_filter_state(cfg.stereo_algorithm);
                 }
                 unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) }
             }
