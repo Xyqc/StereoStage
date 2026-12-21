@@ -1082,7 +1082,7 @@ mod tests {
     #[test]
     fn width_zero_collapses_side_to_mono() {
         let mut pcm = [1.0, -1.0];
-        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 0.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true };
+        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 0.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true, stereo_algorithm: 0 };
         process_stereo(&mut pcm, cfg);
         assert!((pcm[0] - 0.0).abs() < 1e-6);
         assert!((pcm[1] - 0.0).abs() < 1e-6);
@@ -1091,7 +1091,7 @@ mod tests {
     #[test]
     fn limiter_bounds_hot_samples() {
         let mut pcm = [5.0, -5.0];
-        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: true, bitrate: 256000, complexity: 10, music: true };
+        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: true, bitrate: 256000, complexity: 10, music: true, stereo_algorithm: 0 };
         process_stereo(&mut pcm, cfg);
         assert!(pcm[0].abs() < 1.0);
         assert!(pcm[1].abs() < 1.0);
