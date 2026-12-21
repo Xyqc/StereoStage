@@ -1,7 +1,7 @@
 // @description StereoStage experimental WASAPI capture, Phoenix Opus send-path and stereo telemetry adapter for Discord Phoenix through Sunbird.
-// @version 0.7.2
+// @version 0.7.6
 // @author Custom project build
-// @warning Experimental: opt-in force-stereo mode substitutes a guarded shared-mode capture Initialize format only after the same client confirms exact support. Native-code approval is required.
+// @warning Experimental: opt-in force-stereo mode preserves the original WASAPI microphone capture format in this diagnostic build. Native-code approval is required.
 // @platform windows-x86_64
 // @permissions native
 // @enabled false
@@ -28,17 +28,17 @@ const settings = phoenix.settings.define({
   enabled: {
     type: "switch",
     title: "Enable StereoStage",
-    description: "Enables the native Phoenix/WASAPI and Opus encoder adapter. Validated capture packets are processed on an owned copy; if Phoenix later presents dual-mono PCM to a stereo Opus encoder, a restrained final-stage pseudo-stereo side signal is added there. No endpoint or Equalizer APO settings are changed.",
+    description: "Enables the native Phoenix/WASAPI and Opus encoder adapter. Mono-origin WASAPI capture packets pass through untouched. Only genuine stereo capture can receive optional gain, balance and linked limiting on an owned copy; if Phoenix later presents dual-mono PCM to a stereo Opus encoder, a restrained final-stage pseudo-stereo side signal is added there. No endpoint or Equalizer APO settings are changed.",
     default: false,
     onChange: () => requestApply(),
   },
   outputMode: {
     type: "select",
     title: "Output channel mode",
-    description: "Force 2-channel mode combines a guarded WASAPI 48 kHz stereo PCM16 capture format with signature-validated Phoenix send-path hooks. When enabled, StereoStage marks Phoenix's stereo-send codec selection and requests the stereo OpusEncoder mode. The native status then reports actual encoder channel arguments, successful Opus packet TOC stereo bits, and whether the encoded PCM has different left/right samples. This is still pseudo-stereo when the microphone endpoint mix is mono. Rejoin voice after switching.",
+    description: "Diagnostic build 0.7.6 deliberately preserves the original WASAPI microphone capture format. Force 2-channel mode tests only the signature-validated Phoenix stereo-send selection and Opus encoder configuration; it does not rewrite the capture format. The native status then reports actual encoder channel arguments, successful Opus packet TOC stereo bits, and whether the encoded PCM has different left/right samples. This is still pseudo-stereo when the microphone endpoint mix is mono. Rejoin voice after switching.",
     options: [
       { value: "preserve", label: "Preserve source channels" },
-      { value: "force-stereo", label: "Force 2-channel Opus + pseudo-stereo capture" },
+      { value: "force-stereo", label: "Force 2-channel Opus + encoder-boundary pseudo-stereo" },
     ],
     default: "preserve",
     onChange: () => requestApply(),
@@ -73,7 +73,7 @@ const settings = phoenix.settings.define({
   gainDb: {
     type: "number",
     title: "Microphone gain (dB)",
-    description: "Live PCM16 capture gain in dB. Applies to the configured microphone after successful stereo capture initialization.",
+    description: "Live PCM16 capture gain in dB. Applies only to genuine stereo-origin capture; mono-origin capture is left untouched.",
     min: -12,
     max: 18,
     step: 0.5,
@@ -93,7 +93,7 @@ const settings = phoenix.settings.define({
   balance: {
     type: "number",
     title: "Left / right balance",
-    description: "Live left/right level balance applied to the microphone capture buffer.",
+    description: "Live left/right level balance applied only to genuine stereo-origin capture buffers. Mono-origin capture is left untouched.",
     min: -100,
     max: 100,
     step: 1,
@@ -103,7 +103,7 @@ const settings = phoenix.settings.define({
   limiter: {
     type: "switch",
     title: "Soft peak limiter",
-    description: "Applies a soft saturation limiter to the processed microphone capture samples.",
+    description: "Applies a soft saturation limiter only to genuine stereo-origin capture samples. Mono-origin capture is left untouched.",
     default: true,
     onChange: () => requestApply(),
   },
@@ -112,9 +112,15 @@ const settings = phoenix.settings.define({
     title: "Refresh native status",
     onPress: () => refreshStatus(),
   },
+  resetSessionStats: {
+    type: "button",
+    title: "Reset session statistics",
+    description: "Reset capture and Opus activity counters without changing audio settings or detaching hooks. Use before reconnecting to voice for a fresh measurement window.",
+    onPress: () => resetSessionStats(),
+  },
   showStatus: {
     type: "notice",
-    title: "Status is written to the Sunbird Console. First check phoenix.ready and all four hooks. Then check opusCreate48kStereo, opusPackets, opusStereoTocPackets, opusPseudoStereoPackets and opusDistinctLrPackets. Stereo TOC packets prove local stereo Opus encoding; pseudo-stereo counters and L/R difference prove distinct encoder input. A separate remote listener is still needed to confirm delivery/playback.",
+    title: "Status is written to the Sunbird Console. First check phoenix.ready and the Phoenix/WASAPI hook flags. Then check opusCreate48kStereo, opusPackets, opusStereoTocPackets, opusPseudoStereoPackets and opusDistinctLrPackets. Use Reset session statistics before a controlled test; reconnect to voice to observe fresh codec-selection and capture-initialization events. Stereo TOC is local encoder evidence; a separate remote listener is still needed to confirm playback.",
   },
 });
 
@@ -157,7 +163,7 @@ async function ensureNative() {
     throw new Error("The native DLL hash has not been generated. Run scripts/Build-StereoStage.ps1 first, then install the generated dist/stereo-stage.js file.");
   }
   nativeLibraryId = await phoenix.native.load(STEREOSTAGE_NATIVE_URL, STEREOSTAGE_NATIVE_SHA256);
-  logStatus("StereoStage 0.7 loaded. The native module now scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains gated by the explicit setting; check phoenix.ready and Opus packet telemetry before relying on it.");
+  logStatus("StereoStage 0.7.6 loaded. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
   return nativeLibraryId;
 }
 
@@ -191,6 +197,16 @@ async function requestApply() {
   } finally {
     applyInFlight = false;
   }
+}
+
+function resetSessionStats() {
+  if (nativeLibraryId === null) {
+    logStatus("Enable StereoStage before resetting session statistics.");
+    return;
+  }
+  const result = callNative("stereostage_reset_session_stats", "");
+  if (result) logStatus(result);
+  refreshStatus();
 }
 
 async function refreshStatus() {
