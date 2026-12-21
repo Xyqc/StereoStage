@@ -162,7 +162,7 @@ For a fresh test window:
 7. Record on a separate receiving client and analyze the actual WAV.
 
 Key telemetry:
-- initializeStereoRewriteApplied: always expected to remain zero in diagnostic 0.7.8; the WASAPI format rewrite is disabled.
+- initializeStereoRewriteApplied: always expected to remain zero in diagnostic 0.7.9; the WASAPI format rewrite is disabled.
 - captureSilentPackets: target WASAPI packets marked silent.
 - captureDiscontinuityPackets: target WASAPI packets flagged as discontinuous.
 - captureTimestampErrorPackets: target WASAPI packets with uncertain timestamps.
