@@ -120,7 +120,7 @@ const settings = phoenix.settings.define({
   },
   showStatus: {
     type: "notice",
-    title: "Status is written to the Sunbird Console. First check phoenix.ready and the Phoenix/WASAPI hook flags. Then check opusCreate48kStereo, opusPackets, opusStereoTocPackets, opusPseudoStereoPackets, opusDistinctLrPackets and pseudoStereoLayoutBypassCalls. Use Reset session statistics before a controlled test; reconnect to voice to observe fresh codec-selection and capture-initialization events. Stereo TOC is local encoder evidence; a separate remote listener is still needed to confirm playback.",
+    title: "Status is written to the Sunbird Console. First check phoenix.ready and the Phoenix/WASAPI hook flags. Then check opusCreate48kStereo, opusPackets, opusStereoTocPackets, opusPseudoStereoPackets, opusDistinctLrPackets and pseudoStereoLayoutBypassCalls. WASAPI status also reports silent, discontinuity and timestamp-error capture packet counts. Use Reset session statistics before a controlled test; reconnect to voice to observe fresh codec-selection and capture-initialization events. Stereo TOC is local encoder evidence; a separate remote listener is still needed to confirm playback.",
   },
 });
 
