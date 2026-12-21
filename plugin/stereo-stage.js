@@ -83,7 +83,7 @@ const settings = phoenix.settings.define({
   stereoWidth: {
     type: "number",
     title: "Stereo width (%)",
-    description: "Controls synthetic side width. If Phoenix's voice-processing stage collapses the mic to dual-mono, StereoStage creates a subtle 7 ms delayed/high-passed side signal at the final Opus encoder input. This is pseudo-stereo, not recovered microphone stereo.",
+    description: "Controls synthetic side width. If Phoenix's voice-processing stage collapses the mic to dual-mono, StereoStage generates a side signal at the final Opus encoder input using the selected Classic 7 ms delay or experimental Diffuse all-pass algorithm. This is pseudo-stereo, not recovered microphone stereo.",
     min: 0,
     max: 200,
     step: 5,
