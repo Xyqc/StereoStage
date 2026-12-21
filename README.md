@@ -16,7 +16,7 @@ The current development configuration uses the following path:
 4. **Phoenix send-path hooks** request stereo send selection and a two-channel Opus encoder in Force 2-channel mode. The resolver targets the embedded Opus implementation in `discord_media_core.dll`; it does not depend on a separate `opus.dll` export.
 5. **Opus-boundary pseudo-stereo fallback** checks the interleaved float PCM immediately before `opus_encode_float`. If the encoder is known to be stereo and the input is effectively dual-mono, it creates a low-level delayed/high-passed side signal in an owned per-thread scratch buffer. If meaningful left/right differences are already present, the input passes through unchanged.
 
-The pseudo-stereo fallback is the current mono-to-stereo generation stage. Keeping mono side synthesis in one place avoids cascading two separate decorrelators.
+The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASAPI copy path does not synthesize a side signal for mono-origin input; it preserves genuine stereo side content and applies gain, balance, width and linked limiting where appropriate. Keeping mono side synthesis at one boundary avoids cascading two decorrelators.
 
 ## Features
 
@@ -109,6 +109,7 @@ The 25% value is a starting point, not a universally optimal setting. Test with 
 - `opusPackets`: encode calls that returned a packet.
 - `opusStereoTocPackets` / `opusMonoTocPackets`: packet TOC stereo/mono bit counts observed at the hooked encoder boundary.
 - `opusDistinctLrPackets`: returned packets whose PCM input had a measurable left/right difference.
+- `Reset session statistics`: clears capture/Initialize and Phoenix/Opus activity counters while retaining hook readiness and the last negotiated-format snapshot. Reconnect to voice after resetting when you want a fresh codec-selection and capture-initialization window.
 - `opusPseudoStereoPackets` / `opusPseudoStereoFrames`: packets and frames modified by the encoder-boundary fallback.
 - `lastInputLrDifferenceRatio`: left/right difference ratio for the most recently observed encode call; it is not a session average and can be zero on a quiet or identical final frame.
 
@@ -139,7 +140,7 @@ Do not publish personal device identifiers, endpoint GUIDs, local usernames, pri
 
 ## Compatibility and versioning
 
-The plugin version shown by the native build is currently based on the `0.7.2` development line. Runtime changes and integration fixes may exist in a working tree before a formal version bump. Check the source and build notes in this repository rather than assuming that a version string alone identifies every experimental change.
+The source version is `0.7.3`. This maintenance revision removes unused legacy Int16/destroy-hook code, simplifies the WASAPI owned-copy processor, adds explicit session-counter reset, and sets 25% as the conservative default width. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
 
 ## License
 
