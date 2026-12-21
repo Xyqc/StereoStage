@@ -1,0 +1,40 @@
+﻿# Rust build output
+/target/
+/native/target/
+
+# Compiled binaries
+*.dll
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.obj
+*.exe
+
+# IDE files
+.vs/
+.idea/
+
+# Logs and diagnostics
+*.log
+/logs/
+/diagnostics/
+
+# Audio test recordings
+*.wav
+*.mp3
+*.flac
+
+# Temporary files
+*.tmp
+*.bak
+*.dmp
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Windows
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,61 @@
+StereoStage 0.7.2 — experimental WASAPI capture DSP + Phoenix Opus send-path hooks
+
+Status
+------
+- The JavaScript plugin passes Node.js syntax validation.
+- An independent Python reproduction of the structural locator finds one unique match for every required target in both supplied discord_media_core.dll images.
+- The Rust native module has NOT been compiled or runtime-tested here: this environment does not contain rustc, cargo, or rustfmt. Build on the Windows x64 host before enabling native processing.
+
+Resolved Phoenix 2.0.101989 send-path functions
+-----------------------------------------------
+Active DLL SHA-256: 5669DDAD2E87F04F74E26F737AF5564F87681046E0F5C1386509C43DD98E4DA0
+Backup DLL SHA-256: C824286D137B1337EF6012F5834D6629CEB762D4E3F1FFE3FDC4BDC910D559EF
+
+Active DLL RVAs:
+- OpusEncoder::new:       0x820e60
+- embedded opus_encoder_create: 0x2994400
+- embedded opus_encoder_ctl:    0x29948f0
+- embedded opus_encode_float:   0x2994840
+- Conn::set_codecs:       0x8e6af0
+
+Backup DLL RVAs (different build image layout):
+- OpusEncoder::new:       0xa89ca0
+- embedded opus_encoder_create: 0x2ec26a0
+- embedded opus_encoder_ctl:    0x2ec2b90
+- embedded opus_encode_float:   0x2ec2ae0
+- Conn::set_codecs:       0xb5bc30
+
+Implementation
+--------------
+- Scan only the loaded PE32+ media-core .text section; no fixed RVA is reused.
+- Require exactly one match for every function pattern and validate wrapper-to-Opus relative-call relationships and nearby prologues before installing hooks.
+- Install four detours as one fail-closed set: Conn::set_codecs, OpusEncoder::new, embedded opus_encoder_create, and embedded opus_encode_float.
+- The opus_encode_float detour is pass-through telemetry only; the WASAPI capture-copy path remains the single PCM DSP stage, preventing gain/width/limiting from being applied twice.
+- Force stereo is gated by both plugin Enabled and explicit Force 2-channel mode. It marks Phoenix's codec-selection field and requests the 2-channel OpusEncoder constructor mode.
+- Record successful 48 kHz mono/stereo encoder creations, encode calls, returned packet count, packet TOC stereo flag, and pre-encode left/right PCM difference.
+- The TOC stereo bit (RFC 6716 bit 2) proves local Opus packet channel signaling. It does not prove remote network delivery/playback.
+- Preserve source channels remains the default. No signatures or RVAs should be reused for a different DLL without rescanning.
+
+Validation gates on the Windows host
+------------------------------------
+1. Build successfully with scripts\Build-StereoStage.ps1.
+2. Phoenix native status reports phoenix.ready=true and all four internal detours installed.
+3. After rejoining voice: opusCreate48kStereo > 0.
+4. During speech: opusPackets > 0 and opusStereoTocPackets > 0.
+5. For distinct L/R content: opusDistinctLrPackets > 0 and lastInputLrDifferenceRatio > 0.
+6. Verify remote receipt separately with a second Discord client/listener.
+
+If scan/hook validation fails, no internal hook set should remain attached. Report the complete phoenix status and lastError. Do not guess offsets or bypass the scanner.
+
+The 0.6.0 copy-backed WASAPI capture DSP and format substitution remain experimental. A mono engine mix is not true stereo; the 7 ms decorrelator creates pseudo-stereo only. The borrowed WASAPI packet memory is not written to, but GetBuffer pointer substitution still requires live validation.
+
+Build/install
+-------------
+Use a Windows x64 machine with Rust MSVC toolchain, Windows SDK and the supported Sunbird runtime. Build with:
+  Set-ExecutionPolicy -Scope Process Bypass
+  .\scripts\Build-StereoStage.ps1
+
+Install dist\stereo-stage.js, approve native permission only after reviewing source, restart Phoenix, and start with Preserve mode. Enable Force 2-channel only for the explicit test. Rejoin voice after switching modes. Disable StereoStage and return to Preserve if audio or Phoenix becomes unstable.
+
+
+0.7.2 changes: added a final-stage pseudo-stereo fallback inside the verified opus_encode_float detour. It only acts on stereo encoders receiving effectively dual-mono float PCM; existing L/R differences pass through unchanged. It uses a 7 ms delayed 300 Hz high-passed mid signal, an owned per-thread scratch buffer and linked peak limiting. New telemetry: opusPseudoStereoPackets and opusPseudoStereoFrames. Native Rust build still requires local Windows/MSVC verification.

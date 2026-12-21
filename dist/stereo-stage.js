@@ -1,0 +1,209 @@
+// @description StereoStage experimental WASAPI capture, Phoenix Opus send-path and stereo telemetry adapter for Discord Phoenix through Sunbird.
+// @version 0.7.2
+// @author Custom project build
+// @warning Experimental: opt-in force-stereo mode substitutes a guarded shared-mode capture Initialize format only after the same client confirms exact support. Native-code approval is required.
+// @platform windows-x86_64
+// @permissions native
+// @enabled false
+
+/*
+ * StereoStage is an original Sunbird plugin. Its native companion is built from
+ * this project's native/src/lib.rs and is installed into Sunbird's SHA-256
+ * native cache by scripts/Build-StereoStage.ps1.
+ *
+ * The cache URL must be HTTPS because Sunbird validates URLs even when the
+ * matching SHA-256 DLL is already present locally. The .invalid host is
+ * deliberately non-routable; the local cache file is installed by the builder.
+ */
+
+const STEREOSTAGE_NATIVE_URL = "https://stereostage.invalid/stereo_stage_native.dll";
+const STEREOSTAGE_NATIVE_SHA256 = "cc9495d5c9ab8a0dbf18cb25ac7b92a2aa8ad826af4e6af56abb05937b924ff4";
+
+let nativeLibraryId = null;
+let lastStatus = "Native module has not been loaded.";
+let applyInFlight = false;
+let applyAgain = false;
+
+const settings = phoenix.settings.define({
+  enabled: {
+    type: "switch",
+    title: "Enable StereoStage",
+    description: "Enables the native Phoenix/WASAPI and Opus encoder adapter. Validated capture packets are processed on an owned copy; if Phoenix later presents dual-mono PCM to a stereo Opus encoder, a restrained final-stage pseudo-stereo side signal is added there. No endpoint or Equalizer APO settings are changed.",
+    default: false,
+    onChange: () => requestApply(),
+  },
+  outputMode: {
+    type: "select",
+    title: "Output channel mode",
+    description: "Force 2-channel mode combines a guarded WASAPI 48 kHz stereo PCM16 capture format with signature-validated Phoenix send-path hooks. When enabled, StereoStage marks Phoenix's stereo-send codec selection and requests the stereo OpusEncoder mode. The native status then reports actual encoder channel arguments, successful Opus packet TOC stereo bits, and whether the encoded PCM has different left/right samples. This is still pseudo-stereo when the microphone endpoint mix is mono. Rejoin voice after switching.",
+    options: [
+      { value: "preserve", label: "Preserve source channels" },
+      { value: "force-stereo", label: "Force 2-channel Opus + pseudo-stereo capture" },
+    ],
+    default: "preserve",
+    onChange: () => requestApply(),
+  },
+  bitrate: {
+    type: "number",
+    title: "Opus bitrate (kbit/s)",
+    description: "Applied to detected 48 kHz Phoenix Opus voice encoders after the structural hook set validates and installs. Check phoenix.ready in native status before treating these controls as active.",
+    min: 64,
+    max: 512,
+    step: 16,
+    default: 256,
+    onChange: () => requestApply(),
+  },
+  complexity: {
+    type: "number",
+    title: "Opus complexity",
+    description: "Applied to detected 48 kHz Phoenix Opus voice encoders after the structural hook set validates and installs. Check phoenix.ready in native status before treating these controls as active.",
+    min: 1,
+    max: 10,
+    step: 1,
+    default: 10,
+    onChange: () => requestApply(),
+  },
+  musicSignal: {
+    type: "switch",
+    title: "Music signal mode",
+    description: "Applied to detected 48 kHz Phoenix Opus voice encoders after the structural hook set validates and installs. Check phoenix.ready in native status before treating these controls as active.",
+    default: true,
+    onChange: () => requestApply(),
+  },
+  gainDb: {
+    type: "number",
+    title: "Microphone gain (dB)",
+    description: "Live PCM16 capture gain in dB. Applies to the configured microphone after successful stereo capture initialization.",
+    min: -12,
+    max: 18,
+    step: 0.5,
+    default: 0,
+    onChange: () => requestApply(),
+  },
+  stereoWidth: {
+    type: "number",
+    title: "Stereo width (%)",
+    description: "Controls synthetic side width. If Phoenix's voice-processing stage collapses the mic to dual-mono, StereoStage creates a subtle 7 ms delayed/high-passed side signal at the final Opus encoder input. This is pseudo-stereo, not recovered microphone stereo.",
+    min: 0,
+    max: 200,
+    step: 5,
+    default: 100,
+    onChange: () => requestApply(),
+  },
+  balance: {
+    type: "number",
+    title: "Left / right balance",
+    description: "Live left/right level balance applied to the microphone capture buffer.",
+    min: -100,
+    max: 100,
+    step: 1,
+    default: 0,
+    onChange: () => requestApply(),
+  },
+  limiter: {
+    type: "switch",
+    title: "Soft peak limiter",
+    description: "Applies a soft saturation limiter to the processed microphone capture samples.",
+    default: true,
+    onChange: () => requestApply(),
+  },
+  refreshStatus: {
+    type: "button",
+    title: "Refresh native status",
+    onPress: () => refreshStatus(),
+  },
+  showStatus: {
+    type: "notice",
+    title: "Status is written to the Sunbird Console. First check phoenix.ready and all four hooks. Then check opusCreate48kStereo, opusPackets, opusStereoTocPackets, opusPseudoStereoPackets and opusDistinctLrPackets. Stereo TOC packets prove local stereo Opus encoding; pseudo-stereo counters and L/R difference prove distinct encoder input. A separate remote listener is still needed to confirm delivery/playback.",
+  },
+});
+
+function configPayload() {
+  const fields = [
+    settings.enabled ? "1" : "0",
+    settings.outputMode === "force-stereo" ? "1" : "0",
+    String(Number(settings.gainDb) || 0),
+    String(Number.isFinite(Number(settings.stereoWidth)) ? Number(settings.stereoWidth) : 100),
+    String(Number(settings.balance) || 0),
+    settings.limiter ? "1" : "0",
+    String(Math.round((Number(settings.bitrate) || 256) * 1000)),
+    String(Math.round(Number(settings.complexity) || 10)),
+    settings.musicSignal ? "1" : "0",
+  ];
+  return fields.join("|");
+}
+
+function logStatus(message) {
+  lastStatus = String(message);
+  phoenix.log.info("[StereoStage] " + lastStatus);
+}
+
+function callNative(name, argument) {
+  if (nativeLibraryId === null || !phoenix.native) return undefined;
+  try {
+    return phoenix.native.call(nativeLibraryId, name, argument || "");
+  } catch (error) {
+    logStatus("Native call " + name + " failed: " + String(error));
+    return undefined;
+  }
+}
+
+async function ensureNative() {
+  if (nativeLibraryId !== null) return nativeLibraryId;
+  if (!phoenix.native || typeof phoenix.native.load !== "function") {
+    throw new Error("This Sunbird build does not expose phoenix.native. Update Sunbird before using StereoStage.");
+  }
+  if (!/^[0-9a-f]{64}$/i.test(STEREOSTAGE_NATIVE_SHA256) || STEREOSTAGE_NATIVE_SHA256.includes("__")) {
+    throw new Error("The native DLL hash has not been generated. Run scripts/Build-StereoStage.ps1 first, then install the generated dist/stereo-stage.js file.");
+  }
+  nativeLibraryId = await phoenix.native.load(STEREOSTAGE_NATIVE_URL, STEREOSTAGE_NATIVE_SHA256);
+  logStatus("StereoStage 0.7 loaded. The native module now scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains gated by the explicit setting; check phoenix.ready and Opus packet telemetry before relying on it.");
+  return nativeLibraryId;
+}
+
+async function applyNow() {
+  if (!settings.enabled) {
+    if (nativeLibraryId !== null) {
+      callNative("stereostage_configure", configPayload());
+      logStatus("StereoStage is disabled. PCM capture processing and force-stereo substitution are disabled for newly initialized clients; reconnect the voice channel to recreate capture.");
+    }
+    return;
+  }
+  await ensureNative();
+  const result = callNative("stereostage_configure", configPayload());
+  if (result) logStatus(result);
+  await refreshStatus();
+}
+
+async function requestApply() {
+  if (applyInFlight) {
+    applyAgain = true;
+    return;
+  }
+  applyInFlight = true;
+  try {
+    do {
+      applyAgain = false;
+      await applyNow();
+    } while (applyAgain);
+  } catch (error) {
+    logStatus(String(error));
+  } finally {
+    applyInFlight = false;
+  }
+}
+
+async function refreshStatus() {
+  if (nativeLibraryId === null) {
+    logStatus(lastStatus);
+    return;
+  }
+  const result = callNative("stereostage_get_status", "");
+  if (result) logStatus(result);
+}
+
+if (settings.enabled) requestApply();
+phoenix.onUnload(() => {
+  // Sunbird removes this plugin's native hooks when the native library unloads.
+  nativeLibraryId = null;
+});

@@ -1,0 +1,15 @@
+[package]
+name = "stereo_stage_native"
+version = "0.7.2"
+edition = "2021"
+
+[lib]
+name = "stereo_stage_native"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

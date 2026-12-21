@@ -1,0 +1,946 @@
+#![allow(non_snake_case)]
+
+use core::ffi::c_void;
+use std::mem::transmute;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+#[cfg(windows)]
+mod wasapi;
+#[cfg(windows)]
+mod phoenix;
+
+const SUNBIRD_ABI_VERSION: u32 = 1;
+const OPUS_APPLICATION_VOIP: i32 = 2048;
+const OPUS_APPLICATION_AUDIO: i32 = 2049;
+const OPUS_SET_BITRATE_REQUEST: i32 = 4002;
+const OPUS_SET_VBR_REQUEST: i32 = 4006;
+const OPUS_SET_BANDWIDTH_REQUEST: i32 = 4008;
+const OPUS_SET_COMPLEXITY_REQUEST: i32 = 4010;
+const OPUS_SET_DTX_REQUEST: i32 = 4016;
+const OPUS_SET_FORCE_CHANNELS_REQUEST: i32 = 4022;
+const OPUS_SET_SIGNAL_REQUEST: i32 = 4024;
+const OPUS_BANDWIDTH_FULLBAND: i32 = 1105;
+const OPUS_SIGNAL_MUSIC: i32 = 3002;
+const MAX_FRAME_SAMPLES: usize = 5760;
+const ENABLE_OPUS_BOUNDARY_PSEUDO_STEREO: bool = true;
+const ENCODER_SLOTS: usize = 128;
+
+// Reusable conversion buffers for the Opus int16 detour. Keep these per-thread
+// so the real-time encode path does not allocate a fresh Vec for every frame.
+// Each buffer is sized lazily to the maximum interleaved stereo frame size.
+#[cfg(windows)]
+thread_local! {
+    static PCM_I16_FLOAT_SCRATCH: std::cell::RefCell<Vec<f32>> =
+        std::cell::RefCell::new(Vec::with_capacity(MAX_FRAME_SAMPLES * 2));
+    static PCM_I16_OUTPUT_SCRATCH: std::cell::RefCell<Vec<i16>> =
+        std::cell::RefCell::new(Vec::with_capacity(MAX_FRAME_SAMPLES * 2));
+}
+
+// Final-stage fallback for Phoenix pipelines that accept a stereo encoder but
+// hand it dual-mono PCM after their own voice-processing stage. The owned
+// interleaved scratch buffer lives on the encode thread and is passed to Opus
+// only for the duration of opus_encode_float. Genuine stereo input is untouched.
+#[cfg(windows)]
+const OPUS_PSEUDO_DELAY_FRAMES: usize = 336; // 7 ms at 48 kHz
+
+#[cfg(windows)]
+struct OpusFloatDspState {
+    encoder: usize,
+    delay: [f32; OPUS_PSEUDO_DELAY_FRAMES],
+    cursor: usize,
+    previous_delayed: f32,
+    highpass_state: f32,
+    scratch: Vec<f32>,
+}
+
+#[cfg(windows)]
+impl OpusFloatDspState {
+    fn new() -> Self {
+        Self {
+            encoder: 0,
+            delay: [0.0; OPUS_PSEUDO_DELAY_FRAMES],
+            cursor: 0,
+            previous_delayed: 0.0,
+            highpass_state: 0.0,
+            scratch: Vec::with_capacity(MAX_FRAME_SAMPLES * 2),
+        }
+    }
+
+    fn reset_for(&mut self, encoder: usize) {
+        self.encoder = encoder;
+        self.delay.fill(0.0);
+        self.cursor = 0;
+        self.previous_delayed = 0.0;
+        self.highpass_state = 0.0;
+        self.scratch.clear();
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static OPUS_FLOAT_DSP_STATE: std::cell::RefCell<OpusFloatDspState> =
+        std::cell::RefCell::new(OpusFloatDspState::new());
+}
+
+// This layout mirrors Sunbird's documented crates/runtime/src/native.rs Api v1.
+type Reply = unsafe extern "C" fn(slot: *mut c_void, bytes: *const u8, len: usize);
+type DrawCallback = unsafe extern "C" fn(renderer: usize, entering: i32);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SunbirdApi {
+    version: u32,
+    context: usize,
+    log: unsafe extern "C" fn(context: usize, level: u32, text: *const u8, len: usize),
+    hook: unsafe extern "C" fn(context: usize, target: *mut c_void, detour: *mut c_void, original: *mut *mut c_void) -> i32,
+    unhook: unsafe extern "C" fn(context: usize, target: *mut c_void) -> i32,
+    query: unsafe extern "C" fn(context: usize, what: *const u8, len: usize, reply: Reply, slot: *mut c_void) -> i32,
+    observe_draw: unsafe extern "C" fn(context: usize, callback: Option<DrawCallback>) -> i32,
+    redraw: unsafe extern "C" fn(context: usize),
+    index: unsafe extern "C" fn(context: usize) -> *const c_void,
+    cached: unsafe extern "C" fn(context: usize, name: *const u8, len: usize, reply: Reply, slot: *mut c_void) -> i32,
+    cache: unsafe extern "C" fn(context: usize, name: *const u8, len: usize, value: *const u8, value_len: usize) -> i32,
+    keep_frames: unsafe extern "C" fn(context: usize, on: i32) -> i32,
+    present_again: unsafe extern "C" fn(context: usize, pace_with_display: i32),
+    backdrop: unsafe extern "C" fn(context: usize, drawing: i32, reason: *const u8, len: usize) -> i32,
+}
+
+static API: Mutex<Option<SunbirdApi>> = Mutex::new(None);
+static WORKER_GUARD: Mutex<()> = Mutex::new(());
+static STOP_WORKER: AtomicBool = AtomicBool::new(false);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static FORCE_STEREO: AtomicBool = AtomicBool::new(false);
+static LIMITER: AtomicBool = AtomicBool::new(true);
+static MUSIC_SIGNAL: AtomicBool = AtomicBool::new(true);
+static GAIN_DB_BITS: AtomicUsize = AtomicUsize::new(0f32.to_bits() as usize);
+static WIDTH_BITS: AtomicUsize = AtomicUsize::new(1f32.to_bits() as usize);
+static BALANCE_BITS: AtomicUsize = AtomicUsize::new(0f32.to_bits() as usize);
+static BITRATE: AtomicI32 = AtomicI32::new(256_000);
+static COMPLEXITY: AtomicI32 = AtomicI32::new(10);
+static CREATE_HOOKED: AtomicBool = AtomicBool::new(false);
+static ENCODE_HOOKED: AtomicBool = AtomicBool::new(false); // opus_encode_float
+static ENCODE_I16_HOOKED: AtomicBool = AtomicBool::new(false); // opus_encode
+static DESTROY_HOOKED: AtomicBool = AtomicBool::new(false);
+static MONO_ENCODERS: AtomicU64 = AtomicU64::new(0);
+static STEREO_ENCODERS: AtomicU64 = AtomicU64::new(0);
+static FORCED_ENCODERS: AtomicU64 = AtomicU64::new(0);
+static HOOK_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static HOOK_ERROR: Mutex<String> = Mutex::new(String::new());
+static CREATE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static ENCODE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static ENCODE_I16_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static DESTROY_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static CTL_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+static HOOK_TARGET_CREATE: AtomicUsize = AtomicUsize::new(0);
+static HOOK_TARGET_ENCODE: AtomicUsize = AtomicUsize::new(0);
+static HOOK_TARGET_ENCODE_I16: AtomicUsize = AtomicUsize::new(0);
+static HOOK_TARGET_DESTROY: AtomicUsize = AtomicUsize::new(0);
+static MODULE_NAME: Mutex<String> = Mutex::new(String::new());
+
+// Phoenix's current media DLL exports dme_get_interface rather than libopus
+// entry points. This observer records the interface IDs requested by Phoenix
+// and the module-relative addresses returned. It intentionally does not call
+// undocumented interface methods or modify audio.
+static DME_HOOKED: AtomicBool = AtomicBool::new(false);
+static DME_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static WORKER_GENERATION: AtomicU64 = AtomicU64::new(0);
+static DME_HOOK_GUARD: Mutex<()> = Mutex::new(());
+static DME_GET_INTERFACE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static DME_MODULE_BASE: AtomicUsize = AtomicUsize::new(0);
+static DME_CALLS: AtomicU64 = AtomicU64::new(0);
+static DME_MODULE_NAME: Mutex<String> = Mutex::new(String::new());
+const DME_OBSERVATION_SLOTS: usize = 32;
+struct DmeObservation {
+    state: AtomicUsize, // 0 empty, 1 being written, 2 ready
+    id_low: AtomicU64,
+    id_high: AtomicU64,
+    result_rva: AtomicUsize,
+    result_is_null: AtomicBool,
+}
+impl DmeObservation {
+    const fn new() -> Self {
+        Self {
+            state: AtomicUsize::new(0),
+            id_low: AtomicU64::new(0),
+            id_high: AtomicU64::new(0),
+            result_rva: AtomicUsize::new(0),
+            result_is_null: AtomicBool::new(true),
+        }
+    }
+}
+static DME_OBSERVATIONS: [DmeObservation; DME_OBSERVATION_SLOTS] =
+    [const { DmeObservation::new() }; DME_OBSERVATION_SLOTS];
+
+struct EncoderSlot {
+    encoder: AtomicUsize,
+    channel_info: AtomicUsize, // low byte = source channels; next byte = encoded channels
+}
+impl EncoderSlot {
+    const fn new() -> Self {
+        Self { encoder: AtomicUsize::new(0), channel_info: AtomicUsize::new(0) }
+    }
+}
+static ENCODERS: [EncoderSlot; ENCODER_SLOTS] = [const { EncoderSlot::new() }; ENCODER_SLOTS];
+static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
+}
+
+#[cfg(windows)]
+fn module_handle(name: &str) -> *mut c_void {
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    wide.push(0);
+    unsafe { GetModuleHandleW(wide.as_ptr()) }
+}
+
+#[cfg(windows)]
+fn proc_address(module: *mut c_void, name: &'static [u8]) -> *mut c_void {
+    if module.is_null() { return ptr::null_mut(); }
+    unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+}
+
+fn log(level: u32, message: &str) {
+    if let Some(api) = *API.lock().unwrap_or_else(|e| e.into_inner()) {
+        unsafe { (api.log)(api.context, level, message.as_ptr(), message.len()); }
+    }
+}
+
+fn f32_from_atomic(value: &AtomicUsize) -> f32 {
+    f32::from_bits(value.load(Ordering::Relaxed) as u32)
+}
+
+#[derive(Clone, Copy)]
+struct Config {
+    enabled: bool,
+    force_stereo: bool,
+    gain_db: f32,
+    width: f32,
+    balance: f32,
+    limiter: bool,
+    bitrate: i32,
+    complexity: i32,
+    music: bool,
+}
+
+fn config() -> Config {
+    Config {
+        enabled: ENABLED.load(Ordering::Relaxed),
+        force_stereo: FORCE_STEREO.load(Ordering::Relaxed),
+        gain_db: f32_from_atomic(&GAIN_DB_BITS).clamp(-24.0, 24.0),
+        width: f32_from_atomic(&WIDTH_BITS).clamp(0.0, 2.0),
+        balance: f32_from_atomic(&BALANCE_BITS).clamp(-1.0, 1.0),
+        limiter: LIMITER.load(Ordering::Relaxed),
+        bitrate: BITRATE.load(Ordering::Relaxed).clamp(16_000, 512_000),
+        complexity: COMPLEXITY.load(Ordering::Relaxed).clamp(1, 10),
+        music: MUSIC_SIGNAL.load(Ordering::Relaxed),
+    }
+}
+
+fn parse_bool(value: &str) -> bool { matches!(value, "1" | "true" | "on") }
+fn parse_f32(value: Option<&&str>, fallback: f32) -> f32 {
+    value.and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(fallback)
+}
+fn parse_i32(value: Option<&&str>, fallback: i32) -> i32 {
+    value.and_then(|v| v.parse::<i32>().ok()).unwrap_or(fallback)
+}
+
+fn update_config(raw: &str) -> String {
+    let fields: Vec<&str> = raw.split('|').collect();
+    if fields.len() < 9 {
+        return "Invalid config: expected 9 pipe-separated values.".to_owned();
+    }
+    ENABLED.store(parse_bool(fields[0]), Ordering::Relaxed);
+    FORCE_STEREO.store(parse_bool(fields[1]), Ordering::Relaxed);
+    GAIN_DB_BITS.store(parse_f32(fields.get(2), 0.0).clamp(-24.0, 24.0).to_bits() as usize, Ordering::Relaxed);
+    WIDTH_BITS.store((parse_f32(fields.get(3), 100.0).clamp(0.0, 200.0) / 100.0).to_bits() as usize, Ordering::Relaxed);
+    BALANCE_BITS.store((parse_f32(fields.get(4), 0.0).clamp(-100.0, 100.0) / 100.0).to_bits() as usize, Ordering::Relaxed);
+    LIMITER.store(parse_bool(fields[5]), Ordering::Relaxed);
+    BITRATE.store(parse_i32(fields.get(6), 256_000).clamp(16_000, 512_000), Ordering::Relaxed);
+    COMPLEXITY.store(parse_i32(fields.get(7), 10).clamp(1, 10), Ordering::Relaxed);
+    MUSIC_SIGNAL.store(parse_bool(fields[8]), Ordering::Relaxed);
+    #[cfg(windows)]
+    wasapi::set_force_stereo_mode(ENABLED.load(Ordering::Relaxed) && FORCE_STEREO.load(Ordering::Relaxed));
+    wasapi::set_processing_enabled(ENABLED.load(Ordering::Relaxed));
+    "Configuration stored. Force 2-channel mode may substitute a verified stereo PCM16 format at microphone Initialize; validated PCM16 capture buffers receive live gain, balance, limiter and mono-compatible pseudo-stereo processing. Reconnect voice after changing channel mode. Equalizer APO settings are not changed.".to_owned()
+}
+
+fn register_encoder(encoder: *mut c_void, source_channels: i32, encoded_channels: i32) {
+    if encoder.is_null() { return; }
+    let start = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % ENCODER_SLOTS;
+    for offset in 0..ENCODER_SLOTS {
+        let slot = &ENCODERS[(start + offset) % ENCODER_SLOTS];
+        let current = slot.encoder.load(Ordering::Acquire);
+        if current == 0 || current == encoder as usize {
+            slot.channel_info.store((source_channels as usize & 0xff) | ((encoded_channels as usize & 0xff) << 8), Ordering::Release);
+            slot.encoder.store(encoder as usize, Ordering::Release);
+            return;
+        }
+    }
+    let slot = &ENCODERS[start];
+    slot.channel_info.store((source_channels as usize & 0xff) | ((encoded_channels as usize & 0xff) << 8), Ordering::Release);
+    slot.encoder.store(encoder as usize, Ordering::Release);
+}
+
+fn encoder_channels(encoder: *mut c_void) -> Option<(usize, usize)> {
+    let key = encoder as usize;
+    for slot in &ENCODERS {
+        if slot.encoder.load(Ordering::Acquire) == key {
+            let info = slot.channel_info.load(Ordering::Acquire);
+            return Some((info & 0xff, (info >> 8) & 0xff));
+        }
+    }
+    None
+}
+
+fn remove_encoder(encoder: *mut c_void) {
+    let key = encoder as usize;
+    for slot in &ENCODERS {
+        if slot.encoder.load(Ordering::Acquire) == key {
+            slot.encoder.store(0, Ordering::Release);
+            slot.channel_info.store(0, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+fn soft_limit(x: f32) -> f32 {
+    if !x.is_finite() { return 0.0; }
+    if x.abs() <= 0.8 { return x; }
+    let sign = x.signum();
+    let a = x.abs().min(8.0);
+    let over = a - 0.8;
+    sign * (0.8 + 0.2 * (over / (over + 0.2)))
+}
+
+fn process_mono(samples: &mut [f32], cfg: Config) {
+    let gain = 10.0f32.powf(cfg.gain_db / 20.0);
+    for sample in samples.iter_mut() {
+        let mut value = *sample * gain;
+        if cfg.limiter { value = soft_limit(value); }
+        *sample = value;
+    }
+}
+
+fn process_stereo(samples: &mut [f32], cfg: Config) {
+    if samples.len() < 2 { return; }
+    let gain = 10.0f32.powf(cfg.gain_db / 20.0);
+    let left_gain = if cfg.balance > 0.0 { 1.0 - cfg.balance } else { 1.0 };
+    let right_gain = if cfg.balance < 0.0 { 1.0 + cfg.balance } else { 1.0 };
+    for frame in samples.chunks_exact_mut(2) {
+        let mid = (frame[0] + frame[1]) * 0.5;
+        let side = (frame[0] - frame[1]) * 0.5 * cfg.width;
+        let mut left = (mid + side) * gain * left_gain;
+        let mut right = (mid - side) * gain * right_gain;
+        if cfg.limiter {
+            left = soft_limit(left);
+            right = soft_limit(right);
+        }
+        frame[0] = left;
+        frame[1] = right;
+    }
+}
+
+fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config) {
+    let address = CTL_ADDRESS.load(Ordering::Acquire);
+    if address == 0 || encoder.is_null() { return; }
+    // libopus exposes opus_encoder_ctl as a C variadic function. We call only
+    // integer-valued SET requests documented by the Opus 1.5 API.
+    type OpusCtl = unsafe extern "C" fn(*mut c_void, i32, ...) -> i32;
+    let ctl: OpusCtl = unsafe { transmute(address) };
+    unsafe {
+        let _ = ctl(encoder, OPUS_SET_BITRATE_REQUEST, cfg.bitrate);
+        let _ = ctl(encoder, OPUS_SET_COMPLEXITY_REQUEST, cfg.complexity);
+        let _ = ctl(encoder, OPUS_SET_VBR_REQUEST, 1i32);
+        let _ = ctl(encoder, OPUS_SET_DTX_REQUEST, 0i32);
+        let _ = ctl(encoder, OPUS_SET_BANDWIDTH_REQUEST, OPUS_BANDWIDTH_FULLBAND);
+        let _ = ctl(encoder, OPUS_SET_SIGNAL_REQUEST, if cfg.music { OPUS_SIGNAL_MUSIC } else { 3001i32 });
+        let _ = ctl(encoder, OPUS_SET_FORCE_CHANNELS_REQUEST, if encoded_channels == 2 { 2i32 } else { 1i32 });
+    }
+}
+
+fn reply(reply_fn: Reply, slot: *mut c_void, value: &str) {
+    unsafe { reply_fn(slot, value.as_ptr(), value.len()); }
+}
+
+fn start_discovery(api: SunbirdApi, early: bool) {
+    *API.lock().unwrap_or_else(|e| e.into_inner()) = Some(api);
+    #[cfg(windows)]
+    {
+        wasapi::set_api(api);
+        // Try to attach before Phoenix initializes its Core Audio clients.
+        // The discovery worker retries if system audio modules load later.
+        wasapi::try_install(api);
+    }
+    STOP_WORKER.store(false, Ordering::Release);
+    let description = if early {
+        "StereoStage early native entry active; observing Phoenix media interfaces before Discord startup."
+    } else {
+        "StereoStage native component loaded. Installing Phoenix DME and WASAPI hooks. Force 2-channel mode is guarded; PCM processing is applied only to validated target-microphone PCM16 capture buffers."
+    };
+    log(2, description);
+    if !DME_WORKER_STARTED.swap(true, Ordering::AcqRel) {
+        let generation = WORKER_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        thread::spawn(move || hook_worker(api, generation));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sunbird_native_init(api_ptr: *const SunbirdApi) -> i32 {
+    if api_ptr.is_null() { return -1; }
+    let api = unsafe { *api_ptr };
+    if api.version != SUNBIRD_ABI_VERSION { return -2; }
+    start_discovery(api, false);
+    0
+}
+
+// Sunbird calls this from its constructor before Discord's own code on the
+// next process start after a native library that exports this entry is loaded.
+// That gives the observer a chance to attach before Phoenix requests DME APIs.
+#[no_mangle]
+pub unsafe extern "C" fn sunbird_native_early(api_ptr: *const SunbirdApi) -> i32 {
+    if api_ptr.is_null() { return -1; }
+    let api = unsafe { *api_ptr };
+    if api.version != SUNBIRD_ABI_VERSION { return -2; }
+    start_discovery(api, true);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn sunbird_native_unload() {
+    // Sunbird calls this immediately before detaching every hook owned by this
+    // library. Disable processing first, stop the discovery worker, and leave
+    // original trampoline pointers intact so an in-flight detour can finish
+    // safely during the host's detach pass.
+    STOP_WORKER.store(true, Ordering::Release);
+    WORKER_GENERATION.fetch_add(1, Ordering::AcqRel);
+    ENABLED.store(false, Ordering::Release);
+    let _guard = WORKER_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let _dme_guard = DME_HOOK_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    CREATE_HOOKED.store(false, Ordering::Release);
+    ENCODE_HOOKED.store(false, Ordering::Release);
+    ENCODE_I16_HOOKED.store(false, Ordering::Release);
+    DESTROY_HOOKED.store(false, Ordering::Release);
+    DME_HOOKED.store(false, Ordering::Release);
+    // Keep the original trampoline and module base intact through unload:
+    // Sunbird detaches the hook immediately after sunbird_native_unload, and
+    // an in-flight detour may still need to call the original function.
+    DME_CALLS.store(0, Ordering::Release);
+    DME_WORKER_STARTED.store(false, Ordering::Release);
+    #[cfg(windows)]
+    {
+        wasapi::prepare_unload();
+        phoenix::prepare_unload();
+    }
+    *DME_MODULE_NAME.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+    for record in &DME_OBSERVATIONS {
+        record.state.store(0, Ordering::Release);
+        record.id_low.store(0, Ordering::Relaxed);
+        record.id_high.store(0, Ordering::Relaxed);
+        record.result_rva.store(0, Ordering::Relaxed);
+        record.result_is_null.store(true, Ordering::Relaxed);
+    }
+    HOOK_TARGET_CREATE.store(0, Ordering::Release);
+    HOOK_TARGET_ENCODE.store(0, Ordering::Release);
+    HOOK_TARGET_ENCODE_I16.store(0, Ordering::Release);
+    HOOK_TARGET_DESTROY.store(0, Ordering::Release);
+    CTL_ADDRESS.store(0, Ordering::Release);
+    for slot in &ENCODERS {
+        slot.encoder.store(0, Ordering::Release);
+        slot.channel_info.store(0, Ordering::Relaxed);
+    }
+    *API.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn stereostage_configure(arg: *const u8, len: usize, reply_fn: Reply, slot: *mut c_void) {
+    if arg.is_null() || len > 4096 {
+        reply(reply_fn, slot, "Invalid configuration payload.");
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(arg, len) };
+    let raw = String::from_utf8_lossy(bytes);
+    let message = update_config(&raw);
+    reply(reply_fn, slot, &message);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, reply_fn: Reply, slot: *mut c_void) {
+    let error = HOOK_ERROR.lock().unwrap_or_else(|e| e.into_inner()).replace('"', "'");
+    let module = MODULE_NAME.lock().unwrap_or_else(|e| e.into_inner()).replace('"', "'");
+    let dme_module = DME_MODULE_NAME.lock().unwrap_or_else(|e| e.into_inner()).replace('"', "'");
+    let cfg = config();
+    #[cfg(windows)]
+    let wasapi_status = wasapi::status_json();
+    #[cfg(not(windows))]
+    let wasapi_status = "{}".to_owned();
+    let mut observations = Vec::new();
+    for record in &DME_OBSERVATIONS {
+        if record.state.load(Ordering::Acquire) != 2 { continue; }
+        let low = record.id_low.load(Ordering::Relaxed).to_le_bytes();
+        let high = record.id_high.load(Ordering::Relaxed).to_le_bytes();
+        let mut id_bytes = [0u8; 16];
+        id_bytes[..8].copy_from_slice(&low);
+        id_bytes[8..].copy_from_slice(&high);
+        let id = id_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let result_rva = record.result_rva.load(Ordering::Relaxed);
+        let result_is_null = record.result_is_null.load(Ordering::Relaxed);
+        observations.push(format!("{{\"idBytes\":\"{}\",\"resultRva\":\"0x{:x}\",\"resultIsNull\":{}}}", id, result_rva, result_is_null));
+    }
+    let dme_observations = observations.join(",");
+    #[cfg(windows)]
+    let capture_device_hook = wasapi::status_capture_hook_installed();
+    #[cfg(not(windows))]
+    let capture_device_hook = false;
+    #[cfg(windows)]
+    let phoenix_status = phoenix::status_json();
+    #[cfg(not(windows))]
+    let phoenix_status = "{}".to_owned();
+    let status = format!(
+        "{{\"plugin\":\"StereoStage\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":{},\"opusDestroyHook\":{},\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Force 2-channel mode uses a guarded WASAPI Initialize format substitution and version-checked Phoenix Opus send-path hooks. With Force mode enabled, StereoStage sets Phoenix's stereo-send selection byte and requests the stereo OpusEncoder mode. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. PCM capture effects remain pseudo-stereo when the microphone endpoint mix is mono.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{}}}",
+        cfg.enabled,
+        CREATE_HOOKED.load(Ordering::Relaxed),
+        ENCODE_HOOKED.load(Ordering::Relaxed),
+        ENCODE_I16_HOOKED.load(Ordering::Relaxed),
+        DESTROY_HOOKED.load(Ordering::Relaxed),
+        module,
+        MONO_ENCODERS.load(Ordering::Relaxed),
+        STEREO_ENCODERS.load(Ordering::Relaxed),
+        FORCED_ENCODERS.load(Ordering::Relaxed),
+        cfg.force_stereo,
+        DME_HOOKED.load(Ordering::Relaxed),
+        dme_module,
+        DME_CALLS.load(Ordering::Relaxed),
+        DME_OBSERVATION_SLOTS,
+        dme_observations,
+        capture_device_hook,
+        error,
+        wasapi_status,
+        phoenix_status,
+    );
+    reply(reply_fn, slot, &status);
+}
+
+#[cfg(windows)]
+fn hook_worker(api: SunbirdApi, generation: u64) {
+    // Phoenix embeds Opus in discord_media_core.dll. The structural scanner
+    // must resolve every required send-path function uniquely before hooks install.
+    for _ in 0..600 {
+        if STOP_WORKER.load(Ordering::Acquire) || WORKER_GENERATION.load(Ordering::Acquire) != generation { return; }
+        wasapi::try_install(api);
+        let _ = install_dme_interface_probe(api, generation);
+        match phoenix::try_install(api) {
+            Some(Ok(())) => return,
+            Some(Err(error)) => {
+                *HOOK_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = format!("Phoenix Opus structural hook scan failed closed: {error}. No internal function hooks were retained.");
+                log(1, &format!("StereoStage: Phoenix Opus structural hook scan failed closed: {error}. No internal function hooks were retained."));
+                return;
+            }
+            None => {}
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if DME_HOOKED.load(Ordering::Acquire) {
+        *HOOK_ERROR.lock().unwrap_or_else(|e| e.into_inner()) =
+            "Phoenix dme_get_interface observer installed, but the Phoenix .text signatures for the embedded Opus send path were not found before timeout. No internal Opus hooks were installed; outgoing Opus channel count is unverified.".to_owned();
+        log(1, "StereoStage: DME observer is active; no verified embedded Opus hook set was found before timeout. No internal Opus hooks were installed and outgoing Opus is unverified.");
+    } else {
+        *HOOK_ERROR.lock().unwrap_or_else(|e| e.into_inner()) =
+            "Phoenix dme_get_interface was not found in the active media module; no audio hooks were installed.".to_owned();
+        log(1, "StereoStage: dme_get_interface was not found; no audio changes were made.");
+    }
+}
+
+#[cfg(windows)]
+fn install_dme_interface_probe(api: SunbirdApi, generation: u64) -> bool {
+    if DME_HOOKED.load(Ordering::Acquire) { return true; }
+    let _guard = DME_HOOK_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    if STOP_WORKER.load(Ordering::Acquire)
+        || WORKER_GENERATION.load(Ordering::Acquire) != generation
+        || DME_HOOKED.load(Ordering::Acquire) {
+        return DME_HOOKED.load(Ordering::Acquire);
+    }
+    for module_name in ["discord_media_core.dll", "discord_media.dll"] {
+        let module = module_handle(module_name);
+        if module.is_null() { continue; }
+        let target = proc_address(module, b"dme_get_interface\0");
+        if target.is_null() { continue; }
+        let original_slot = &DME_GET_INTERFACE_ORIGINAL as *const AtomicPtr<c_void> as *mut *mut c_void;
+        let result = unsafe {
+            (api.hook)(api.context, target, dme_get_interface_detour as *const () as *mut c_void, original_slot)
+        };
+        if result == 0 && !DME_GET_INTERFACE_ORIGINAL.load(Ordering::Acquire).is_null() {
+            DME_MODULE_BASE.store(module as usize, Ordering::Release);
+            *DME_MODULE_NAME.lock().unwrap_or_else(|e| e.into_inner()) = module_name.to_owned();
+            DME_HOOKED.store(true, Ordering::Release);
+            *HOOK_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+            log(2, &format!("StereoStage installed diagnostic observer on {module_name}!dme_get_interface. Audio is not modified."));
+            return true;
+        }
+        *HOOK_ERROR.lock().unwrap_or_else(|e| e.into_inner()) =
+            format!("Found {module_name}!dme_get_interface but Sunbird's hook API returned {result}; no audio changes were made.");
+    }
+    false
+}
+
+#[cfg(windows)]
+type DmeGetInterface = unsafe extern "system" fn(interface_id: *const u8) -> *mut c_void;
+
+#[cfg(windows)]
+unsafe extern "system" fn dme_get_interface_detour(interface_id: *const u8) -> *mut c_void {
+    let original_ptr = DME_GET_INTERFACE_ORIGINAL.load(Ordering::Acquire);
+    if original_ptr.is_null() { return ptr::null_mut(); }
+    let original: DmeGetInterface = unsafe { transmute(original_ptr) };
+    if interface_id.is_null() {
+        return unsafe { original(interface_id) };
+    }
+    // dme_get_interface itself reads exactly 16 bytes from this identifier.
+    // Capture the same bytes before forwarding, then store only a bounded
+    // sample and the returned address relative to the media module.
+    let low = unsafe { ptr::read_unaligned(interface_id.cast::<u64>()) };
+    let high = unsafe { ptr::read_unaligned(interface_id.add(8).cast::<u64>()) };
+    let result = unsafe { original(interface_id) };
+    let index = DME_CALLS.fetch_add(1, Ordering::Relaxed) as usize;
+    if index < DME_OBSERVATION_SLOTS {
+        let record = &DME_OBSERVATIONS[index];
+        record.state.store(1, Ordering::Relaxed);
+        record.id_low.store(low, Ordering::Relaxed);
+        record.id_high.store(high, Ordering::Relaxed);
+        let base = DME_MODULE_BASE.load(Ordering::Acquire);
+        let result_rva = if !result.is_null() && (result as usize) >= base && base != 0 {
+            (result as usize) - base
+        } else {
+            0
+        };
+        record.result_rva.store(result_rva, Ordering::Relaxed);
+        record.result_is_null.store(result.is_null(), Ordering::Relaxed);
+        record.state.store(2, Ordering::Release);
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn hook_worker(_api: SunbirdApi, _generation: u64) {
+    *HOOK_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = "This native component is built for Windows x64 only.".to_owned();
+}
+
+#[cfg(windows)]
+fn install_opus_hooks(api: SunbirdApi) -> bool {
+    if CREATE_HOOKED.load(Ordering::Acquire)
+        && (ENCODE_HOOKED.load(Ordering::Acquire) || ENCODE_I16_HOOKED.load(Ordering::Acquire)) {
+        return true;
+    }
+    HOOK_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    let modules = ["discord_media_core.dll", "discord_media.dll", "Discord.exe", "discord_media.exe", "libopus.dll", "opus.dll"];
+    for module_name in modules {
+        if STOP_WORKER.load(Ordering::Acquire) { return false; }
+        let module = module_handle(module_name);
+        if module.is_null() { continue; }
+        let create = proc_address(module, b"opus_encoder_create\0");
+        let encode_float = proc_address(module, b"opus_encode_float\0");
+        let encode_i16 = proc_address(module, b"opus_encode\0");
+        let ctl = proc_address(module, b"opus_encoder_ctl\0");
+        if create.is_null() || ctl.is_null() || (encode_float.is_null() && encode_i16.is_null()) { continue; }
+
+        let _guard = WORKER_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        if STOP_WORKER.load(Ordering::Acquire) { return false; }
+        if CREATE_HOOKED.load(Ordering::Acquire)
+            && (ENCODE_HOOKED.load(Ordering::Acquire) || ENCODE_I16_HOOKED.load(Ordering::Acquire)) {
+            return true;
+        }
+        CTL_ADDRESS.store(ctl as usize, Ordering::Release);
+
+        let create_slot = &CREATE_ORIGINAL as *const AtomicPtr<c_void> as *mut *mut c_void;
+        let create_result = unsafe {
+            (api.hook)(api.context, create, opus_encoder_create_detour as *const () as *mut c_void, create_slot)
+        };
+        if create_result != 0 || CREATE_ORIGINAL.load(Ordering::Acquire).is_null() {
+            *HOOK_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = format!("Could not hook opus_encoder_create in {module_name} (status {create_result}).");
+            continue;
+        }
+        HOOK_TARGET_CREATE.store(create as usize, Ordering::Release);
+        CREATE_HOOKED.store(true, Ordering::Release);
+
+        let mut any_encode_hooked = false;
+        if !encode_float.is_null() {
+            let original_slot = &ENCODE_ORIGINAL as *const AtomicPtr<c_void> as *mut *mut c_void;
+            let result = unsafe {
+                (api.hook)(api.context, encode_float, opus_encode_float_detour as *const () as *mut c_void, original_slot)
+            };
+            if result == 0 && !ENCODE_ORIGINAL.load(Ordering::Acquire).is_null() {
+                HOOK_TARGET_ENCODE.store(encode_float as usize, Ordering::Release);
+                ENCODE_HOOKED.store(true, Ordering::Release);
+                any_encode_hooked = true;
+            } else {
+                *HOOK_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = format!("Could not hook opus_encode_float in {module_name} (status {result}).");
+            }
+        }
+        if !encode_i16.is_null() {
+            let original_slot = &ENCODE_I16_ORIGINAL as *const AtomicPtr<c_void> as *mut *mut c_void;
+            let result = unsafe {
+                (api.hook)(api.context, encode_i16, opus_encode_i16_detour as *const () as *mut c_void, original_slot)
+            };
+            if result == 0 && !ENCODE_I16_ORIGINAL.load(Ordering::Acquire).is_null() {
+                HOOK_TARGET_ENCODE_I16.store(encode_i16 as usize, Ordering::Release);
+                ENCODE_I16_HOOKED.store(true, Ordering::Release);
+                any_encode_hooked = true;
+            } else {
+                *HOOK_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = format!("Could not hook opus_encode in {module_name} (status {result}).");
+            }
+        }
+        if !any_encode_hooked {
+            unsafe { (api.unhook)(api.context, create); }
+            CREATE_HOOKED.store(false, Ordering::Release);
+            CREATE_ORIGINAL.store(ptr::null_mut(), Ordering::Release);
+            HOOK_TARGET_CREATE.store(0, Ordering::Release);
+            continue;
+        }
+
+        let destroy = proc_address(module, b"opus_encoder_destroy\0");
+        if !destroy.is_null() {
+            let original_slot = &DESTROY_ORIGINAL as *const AtomicPtr<c_void> as *mut *mut c_void;
+            let destroy_result = unsafe {
+                (api.hook)(api.context, destroy, opus_encoder_destroy_detour as *const () as *mut c_void, original_slot)
+            };
+            if destroy_result == 0 && !DESTROY_ORIGINAL.load(Ordering::Acquire).is_null() {
+                HOOK_TARGET_DESTROY.store(destroy as usize, Ordering::Release);
+                DESTROY_HOOKED.store(true, Ordering::Release);
+            }
+        }
+        *MODULE_NAME.lock().unwrap_or_else(|e| e.into_inner()) = module_name.to_owned();
+        *HOOK_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+        log(2, &format!("StereoStage installed original Opus hooks from {module_name}. Capture-channel negotiation is not intercepted."));
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+type OpusEncoderCreate = unsafe extern "C" fn(fs: i32, channels: i32, application: i32, error: *mut i32) -> *mut c_void;
+#[cfg(windows)]
+type OpusEncodeFloat = unsafe extern "C" fn(encoder: *mut c_void, pcm: *const f32, frame_size: i32, data: *mut u8, max_data_bytes: i32) -> i32;
+#[cfg(windows)]
+type OpusEncodeI16 = unsafe extern "C" fn(encoder: *mut c_void, pcm: *const i16, frame_size: i32, data: *mut u8, max_data_bytes: i32) -> i32;
+#[cfg(windows)]
+type OpusEncoderDestroy = unsafe extern "C" fn(encoder: *mut c_void);
+
+#[cfg(windows)]
+unsafe extern "C" fn opus_encoder_create_detour(fs: i32, channels: i32, application: i32, error: *mut i32) -> *mut c_void {
+    let original_ptr = CREATE_ORIGINAL.load(Ordering::Acquire);
+    if original_ptr.is_null() { return ptr::null_mut(); }
+    let original: OpusEncoderCreate = unsafe { transmute(original_ptr) };
+    let cfg = config();
+    let is_voice_encoder = fs == 48_000 && (application == OPUS_APPLICATION_VOIP || application == OPUS_APPLICATION_AUDIO);
+    let encoded_channels = if cfg.enabled && cfg.force_stereo && is_voice_encoder && channels == 1 { 2 } else { channels.clamp(1, 2) };
+    let encoder = unsafe { original(fs, encoded_channels, application, error) };
+    if !encoder.is_null() {
+        phoenix::record_encoder_create(fs, channels, encoded_channels, application);
+    }
+    if !encoder.is_null() && is_voice_encoder {
+        register_encoder(encoder, channels.clamp(1, 2), encoded_channels);
+        if channels == 1 { MONO_ENCODERS.fetch_add(1, Ordering::Relaxed); }
+        if channels == 2 { STEREO_ENCODERS.fetch_add(1, Ordering::Relaxed); }
+        if channels == 1 && encoded_channels == 2 { FORCED_ENCODERS.fetch_add(1, Ordering::Relaxed); }
+        if cfg.enabled { apply_opus_settings(encoder, encoded_channels, cfg); }
+    }
+    encoder
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const f32, frame_size: i32, data: *mut u8, max_data_bytes: i32) -> i32 {
+    let original_ptr = ENCODE_ORIGINAL.load(Ordering::Acquire);
+    if original_ptr.is_null() { return -1; }
+    let original: OpusEncodeFloat = unsafe { transmute(original_ptr) };
+    let cfg = config();
+    let mut encoder_pcm = pcm;
+    let mut used_pseudo_stereo = false;
+
+    // Phoenix may create a true two-channel Opus encoder while its voice
+    // processing stage still delivers dual-mono samples. Only in that case,
+    // synthesize a restrained delayed/high-passed side at the final encoder
+    // boundary. This does not recover independent microphone channels.
+    let result = if cfg.enabled && cfg.force_stereo && !pcm.is_null()
+        && frame_size > 0 && (frame_size as usize) <= MAX_FRAME_SAMPLES
+        && encoder_channels(encoder).map(|(_, encoded)| encoded == 2).unwrap_or(false)
+        && ENABLE_OPUS_BOUNDARY_PSEUDO_STEREO
+        && cfg.width > 0.0
+    {
+        OPUS_FLOAT_DSP_STATE.with(|cell| {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) };
+            };
+            if state.encoder != encoder as usize {
+                state.reset_for(encoder as usize);
+            }
+            let frames = frame_size as usize;
+            let mut difference_energy = 0.0f64;
+            let mut signal_energy = 0.0f64;
+            let mut all_samples_finite = true;
+            for frame in 0..frames {
+                let left = unsafe { *pcm.add(frame * 2) } as f64;
+                let right = unsafe { *pcm.add(frame * 2 + 1) } as f64;
+                if left.is_finite() && right.is_finite() {
+                    let difference = left - right;
+                    difference_energy += difference * difference;
+                    signal_energy += (left * left + right * right) * 0.5;
+                } else {
+                    all_samples_finite = false;
+                    break;
+                }
+            }
+            let difference_rms = (difference_energy / frames.max(1) as f64).sqrt();
+            let signal_rms = (signal_energy / frames.max(1) as f64).sqrt();
+            let difference_ratio = if signal_rms > 1.0e-12 {
+                difference_rms / signal_rms
+            } else { 0.0 };
+
+            // A low threshold avoids touching real stereo while also catching
+            // exactly duplicated channels and tiny numerical differences.
+            let mono_like = all_samples_finite && difference_ratio < 0.002;
+            if mono_like && signal_rms > 1.0e-4 {
+                let sample_count = frames * 2;
+                if state.scratch.len() < sample_count { state.scratch.resize(sample_count, 0.0); }
+                let alpha = (-2.0 * std::f32::consts::PI * 300.0 / 48_000.0).exp();
+                let width = cfg.width.clamp(0.0, 2.0);
+                for frame in 0..frames {
+                    let left = unsafe { *pcm.add(frame * 2) };
+                    let right = unsafe { *pcm.add(frame * 2 + 1) };
+                    let mid = (left + right) * 0.5;
+                    let cursor = state.cursor;
+                    let delayed = state.delay[cursor];
+                    state.delay[cursor] = mid;
+                    state.cursor += 1;
+                    if state.cursor >= OPUS_PSEUDO_DELAY_FRAMES { state.cursor = 0; }
+                    let highpass = delayed - state.previous_delayed + alpha * state.highpass_state;
+                    state.previous_delayed = delayed;
+                    state.highpass_state = highpass;
+                    let side = highpass * 0.16 * width;
+                    let mut out_left = mid + side;
+                    let mut out_right = mid - side;
+                    if cfg.limiter {
+                        let peak = out_left.abs().max(out_right.abs());
+                        if peak > 0.98 {
+                            let linked_gain = 0.98 / peak;
+                            out_left *= linked_gain;
+                            out_right *= linked_gain;
+                        }
+                    }
+                    let index = frame * 2;
+                    // Do not silently hard-clip when the user's limiter is off.
+                    state.scratch[index] = out_left;
+                    state.scratch[index + 1] = out_right;
+                }
+                encoder_pcm = state.scratch.as_ptr();
+                used_pseudo_stereo = true;
+                unsafe { original(encoder, encoder_pcm, frame_size, data, max_data_bytes) }
+            } else {
+                unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) }
+            }
+        })
+    } else {
+        unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) }
+    };
+
+    phoenix::record_encode(encoder, encoder_pcm, frame_size, result, data as *const u8, used_pseudo_stereo);
+    result
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn opus_encode_i16_detour(encoder: *mut c_void, pcm: *const i16, frame_size: i32, data: *mut u8, max_data_bytes: i32) -> i32 {
+    let original_ptr = ENCODE_I16_ORIGINAL.load(Ordering::Acquire);
+    if original_ptr.is_null() { return -1; }
+    let original: OpusEncodeI16 = unsafe { transmute(original_ptr) };
+    let cfg = config();
+    if !cfg.enabled || pcm.is_null() || frame_size <= 0 || frame_size as usize > MAX_FRAME_SAMPLES {
+        return unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) };
+    }
+    let Some((source_channels, encoded_channels)) = encoder_channels(encoder) else {
+        return unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) };
+    };
+    if (encoded_channels != 1 && encoded_channels != 2)
+        || (source_channels != 1 && source_channels != 2)
+        || (encoded_channels == 1 && source_channels != 1) {
+        return unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) };
+    }
+    let frame_count = frame_size as usize;
+    let sample_count = frame_count * encoded_channels;
+    let result = PCM_I16_FLOAT_SCRATCH.with(|float_scratch| {
+        let Ok(mut floats) = float_scratch.try_borrow_mut() else { return None; };
+        PCM_I16_OUTPUT_SCRATCH.with(|int_scratch| {
+            let Ok(mut output) = int_scratch.try_borrow_mut() else { return None; };
+            if floats.len() < sample_count { floats.resize(sample_count, 0.0); }
+            if output.len() < sample_count { output.resize(sample_count, 0); }
+            if encoded_channels == 1 {
+                for i in 0..frame_count { floats[i] = unsafe { *pcm.add(i) } as f32 / 32768.0; }
+                process_mono(&mut floats[..frame_count], cfg);
+            } else if source_channels == 1 {
+                for i in 0..frame_count {
+                    let sample = unsafe { *pcm.add(i) } as f32 / 32768.0;
+                    floats[i * 2] = sample;
+                    floats[i * 2 + 1] = sample;
+                }
+                process_stereo(&mut floats[..sample_count], cfg);
+            } else {
+                for i in 0..sample_count { floats[i] = unsafe { *pcm.add(i) } as f32 / 32768.0; }
+                process_stereo(&mut floats[..sample_count], cfg);
+            }
+            for i in 0..sample_count {
+                let scaled = (floats[i] * 32768.0).round().clamp(-32768.0, 32767.0);
+                output[i] = scaled as i16;
+            }
+            Some(unsafe { original(encoder, output.as_ptr(), frame_size, data, max_data_bytes) })
+        })
+    });
+    result.unwrap_or_else(|| unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) })
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn opus_encoder_destroy_detour(encoder: *mut c_void) {
+    remove_encoder(encoder);
+    let original_ptr = DESTROY_ORIGINAL.load(Ordering::Acquire);
+    if !original_ptr.is_null() {
+        let original: OpusEncoderDestroy = unsafe { transmute(original_ptr) };
+        unsafe { original(encoder); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn center_balance_is_unchanged_at_unity() {
+        let mut pcm = [0.25, -0.25, 0.5, -0.5];
+        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true };
+        process_stereo(&mut pcm, cfg);
+        assert!((pcm[0] - 0.25).abs() < 1e-6);
+        assert!((pcm[1] + 0.25).abs() < 1e-6);
+        assert!((pcm[2] - 0.5).abs() < 1e-6);
+        assert!((pcm[3] + 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn width_zero_collapses_side_to_mono() {
+        let mut pcm = [1.0, -1.0];
+        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 0.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true };
+        process_stereo(&mut pcm, cfg);
+        assert!((pcm[0] - 0.0).abs() < 1e-6);
+        assert!((pcm[1] - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn limiter_bounds_hot_samples() {
+        let mut pcm = [5.0, -5.0];
+        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: true, bitrate: 256000, complexity: 10, music: true };
+        process_stereo(&mut pcm, cfg);
+        assert!(pcm[0].abs() < 1.0);
+        assert!(pcm[1].abs() < 1.0);
+    }
+}
