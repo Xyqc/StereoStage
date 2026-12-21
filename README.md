@@ -93,11 +93,11 @@ For a mono microphone, a conservative voice starting point from the current rece
 ### WASAPI fields
 
 - `initializeStereoRewriteAttempts`: number of guarded rewrite attempts.
-- `initializeStereoSupportHresult`: `0` means the same live client accepted the exact candidate format with `S_OK`.
-- `initializeStereoRewriteApplied`: increments only when the actual `Initialize` call succeeds with the two-channel candidate.
+- `initializeStereoSupportHresult`: historical diagnostic field; no format-support rewrite query is made in the current 0.7.6 build.
+- `initializeStereoRewriteApplied`: expected to remain `0` in 0.7.6 because WASAPI format substitution is disabled.
 - `initializeOriginalChannels`: original Phoenix request; normally `1` for the mono-origin test setup.
-- `initializeSubmittedChannels`: channel count passed to `Initialize`; expected `2` after a successful rewrite.
-- `capturePacketChannels`: channel count of the captured client packet; expected `2` after successful setup.
+- `initializeSubmittedChannels`: remains the original Phoenix-requested channel count in 0.7.6.
+- `capturePacketChannels`: reports the actual capture packet channel count; mono-origin capture remains mono in 0.7.6.
 - `capturePackets` / `stereoCapturePackets`: observed capture activity.
 - `captureDspActive`, `captureDspPackets`, `captureDspFrames`: indicate that validated capture copies were actually processed.
 - `captureDspMonoPackets` and `captureDspStereoPackets`: classify the original source-channel context, not whether the resulting samples are identical.
