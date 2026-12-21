@@ -117,12 +117,13 @@ Stereo encoder creation and a stereo TOC are local encoder evidence. A receiver-
 
 ## Validation notes
 
-The latest receiver-side width sweep used a separate client and local WAV analysis to measure L/R correlation, side-to-mid RMS, and correlation with the expected 7 ms delayed/300 Hz high-pass side signal:
+The 0.7.5 width sweep and the first 0.7.6 receiver recording used a separate client and local WAV analysis to measure L/R correlation, side-to-mid RMS, and correlation with the expected 7 ms delayed/300 Hz high-pass side signal:
 
 - 25%: L/R correlation `0.9999964`; side-to-mid `-57.42 dB`; expected-side correlation `0.01119` (effectively dual-mono in this recording).
 - 100%: L/R correlation `0.9860328`; side-to-mid `-20.47 dB`; expected-side correlation `0.96182`; fitted DSP gain `0.14739` (expected `0.16`).
 - 200%: L/R correlation `0.9403785`; side-to-mid `-14.39 dB`; expected-side correlation `0.97606`; fitted DSP gain `0.30399` (expected `0.32`).
-- No clipped or non-finite samples were found in any recording. The 100% and 200% captures reproduce the expected 336-sample (7 ms) delay. These are separate short recordings, not a perfectly matched A/B or subjective listening test; the unexplained 25% result should not be treated as proof that every low-width setting will fail.
+- First 0.7.6 receiver capture at 100%: L/R correlation `0.9657328`; side-to-mid `-17.23 dB`; exact 336-sample reference correlation `0.57631`; best fit in the 300–372 sample search at 332 samples (`6.92 ms`, correlation `0.59229`); fitted gain `0.13907` (expected `0.16`). Peak was `-4.12 dBFS`; no clipped or non-finite samples were found.
+- All measurements are from separate short recordings, not a perfectly matched A/B or subjective listening test. The 0.7.6 capture contains stronger side energy than the 0.7.5 100% sample, but its measured side waveform is less closely correlated with the exact reference. The cause is not established; the DSP algorithm remains unchanged pending another controlled capture.
 
 ## Important limitations and recovery
 
