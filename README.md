@@ -1,159 +1,146 @@
-# StereoStage — Original Sunbird plugin for Discord Phoenix
+# StereoStage — Sunbird plugin for Discord Phoenix
 
-**StereoStage is an original project.** Its Sunbird JavaScript plugin, Rust native module, PowerShell tooling, and WASAPI adapter are authored in this project. It does not clone or build another stereo-plugin repository.
+StereoStage is an experimental Windows x64 Sunbird plugin for Discord Phoenix. It combines a JavaScript settings/status plugin with a Rust native module. Its purpose is to request a two-channel voice-send path and, when the source is effectively mono, create a restrained pseudo-stereo signal before embedded Opus encoding.
 
-## Current version: 0.7.2 — encoder-boundary pseudo-stereo fallback plus Phoenix Opus send-path hooks
+StereoStage is **not** a way to recover independent left/right microphone information from a mono microphone. Pseudo-stereo creates controlled left/right differences from a mono source; it is not true stereo capture or spatial microphone recording.
 
-Version 0.7.2 adds a final-stage pseudo-stereo fallback at the validated embedded `opus_encode_float` boundary, based on the user's successful 0.7.1 build and live telemetry. Version 0.7.1 fixed the initial compile errors by declaring reusable per-thread Opus int16 conversion buffers and correcting the WASAPI delay-line borrow. Version 0.7.0 introduced the version-checked Phoenix send-path scanner. The 0.7.2 native changes are a source candidate and have not yet been compiled or runtime-tested in this authoring environment because no Rust toolchain is available here.
+> **Status:** Experimental. The project has been built and tested on a Windows x64 Phoenix installation, including receiver-side recordings that contain measurable left/right separation. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update. Do not treat this as a stable or officially supported Discord feature.
 
-This revision adds an opt-in format substitution at Phoenix's actual `IAudioClient::Initialize` call. It is based on the user's Phoenix 2.0.101989 diagnostics and a successful standalone format test on the same microphone endpoint. It is not yet a fully verified end-to-end stereo voice solution.
+## Current architecture
 
-## Evidence from the user's machine
+The current development configuration uses the following path:
 
-Phoenix's real microphone capture and prior format-adapter runs were recorded in the earlier diagnostic builds (0.4/0.5):
+1. **Sunbird plugin UI** exposes the StereoStage controls and native status.
+2. **Guarded WASAPI format adapter** observes the target microphone capture client. In explicit Force 2-channel mode, it only attempts the mono-to-stereo client-format substitution for the narrowly validated shared-mode, non-RAW, `AUTOCONVERTPCM` case. It asks the same `IAudioClient` whether the exact stereo PCM16 format is supported and changes the `Initialize` format only when that query returns `S_OK`.
+3. **WASAPI capture copy path** copies validated PCM16 capture packets into an owned buffer before returning the processed copy to Phoenix. It does not write into the borrowed endpoint buffer. For mono-origin input, the current design does not synthesize a side signal at this stage; genuine stereo input is preserved and can receive the configured gain, balance, width and linked limiting.
+4. **Phoenix send-path hooks** request stereo send selection and a two-channel Opus encoder in Force 2-channel mode. The resolver targets the embedded Opus implementation in `discord_media_core.dll`; it does not depend on a separate `opus.dll` export.
+5. **Opus-boundary pseudo-stereo fallback** checks the interleaved float PCM immediately before `opus_encode_float`. If the encoder is known to be stereo and the input is effectively dual-mono, it creates a low-level delayed/high-passed side signal in an owned per-thread scratch buffer. If meaningful left/right differences are already present, the input passes through unchanged.
 
-- Endpoint: `{0.0.1.00000000}.{91c8cf5c-0c32-4bed-9ffc-10c595e09d01}`.
-- This is the same endpoint GUID where the user's capture endpoint inventory found `EqualizerAPO.dll` registered.
-- WASAPI shared mode; `IAudioClient2::SetClientProperties` category `Other`, options `0` (non-RAW).
-- Phoenix's original `IAudioClient::Initialize` request: `WAVEFORMATEXTENSIBLE`, 48 kHz, 16-bit, mono, channel mask `0x4`.
-- Stream flags `0x88040000`: event callback, `AUTOCONVERTPCM`, and default-quality sample-rate conversion.
-- Phoenix capture used 480-frame packets and the observer saw 891 `IAudioCaptureClient::GetBuffer` calls.
+The pseudo-stereo fallback is the current mono-to-stereo generation stage. Keeping mono side synthesis in one place avoids cascading two separate decorrelators.
 
-The user's separate one-shot format test against that exact endpoint found:
+## Features
 
-- Endpoint mix format: 48 kHz, mono, 32-bit float, channel mask `0x4`.
-- `IAudioClient::IsFormatSupported` for a 48 kHz, 16-bit, stereo `WAVEFORMATEXTENSIBLE` PCM format returned `S_OK`.
-- Setting `IAudioClient2` properties to category `Other`, options `0` returned `S_OK`.
-- Initializing a temporary shared-mode client with Phoenix's `0x88040000` flags and the 2-channel PCM16 format returned `S_OK`.
-- The probe never called `Start`; it did not capture microphone packets or change endpoint settings.
+- Sunbird JavaScript plugin and Rust native module.
+- Explicit Preserve source channels and Force 2-channel modes.
+- Guarded WASAPI format substitution with same-client `IsFormatSupported` validation.
+- Copy-backed PCM16 capture processing; the borrowed WASAPI endpoint buffer is not modified.
+- Gain, balance, width and linked peak limiting for supported capture processing.
+- Phoenix codec-selection and embedded Opus hooks using structural signature validation.
+- Encoder telemetry for channel count, returned Opus packets, stereo TOC, left/right PCM difference and pseudo-stereo processing.
+- WASAPI telemetry for initialization format, channel count, capture packets and copy-processing activity.
 
-Microsoft documents that `AUTOCONVERTPCM` inserts a channel matrixer and sample-rate converter as necessary between the client format passed to `Initialize` and the audio-engine mix format. `IsFormatSupported` returns `S_OK` when the exact requested shared-mode format is supported. See the official Microsoft documentation:
+## Requirements
 
-- [WASAPI stream flags](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants)
-- [IAudioClient::IsFormatSupported](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported)
-- [IAudioClient::Initialize](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)
-- [IAudioClient::GetMixFormat](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getmixformat)
+- Windows x64.
+- Discord Phoenix with Sunbird plugin support.
+- Rust toolchain targeting `x86_64-pc-windows-msvc`.
+- Microsoft C++ Build Tools and a Windows SDK compatible with the Rust MSVC target.
+- PowerShell.
 
-## What 0.6.0 does (retained in 0.7.x)
+The live integration work so far was performed against Phoenix **2.0.101989**. That is a tested reference point, not a promise that other Phoenix builds are compatible.
 
-- Keeps the existing DME and WASAPI observers and the guarded 2-channel Initialize substitution.
-- Adds copy-backed processing in the target `IAudioCaptureClient::GetBuffer` detour, after Windows has delivered the two-channel PCM16 packet but before Phoenix reads it. StereoStage copies the packet to a preallocated thread-local buffer, processes the copy, and returns that owned pointer to Phoenix; it does not write to the borrowed WASAPI endpoint buffer. Phoenix still releases the original endpoint packet through its normal `ReleaseBuffer` call.
-- Tracks the original requested channel count separately from the submitted client channel count. The pseudo-stereo decorrelator is only enabled when the source was mono and the submitted stream is the expected 48 kHz, 16-bit, 2-channel PCM format.
-- Applies gain, balance and linked peak limiting to validated capture PCM copies. For a mono-origin stream, it creates a low-level side component from a 7 ms delayed, 300 Hz high-passed copy of the mono mid signal. Left is `M + S`; right is `M - S`. With balance centred, the side cancels on mono fold-down; panning intentionally changes the centre balance.
-- Reports `captureDspActive`, `captureDspUsesCopy`, `captureDspPackets`, `captureDspFrames`, `captureDspMonoPackets`, and `captureDspStereoPackets` so format negotiation is not confused with actual sample processing.
-- Leaves **Preserve source channels** as the default.
-- In **Force 2-channel output** mode, targets only the configured microphone endpoint GUID above.
-- Only considers a rewrite when Phoenix calls `IAudioClient::Initialize` for that endpoint in shared mode, with `AUTOCONVERTPCM`, after `SetClientProperties` has been observed as non-RAW.
-- Only considers the exact original input layout observed on the user's machine: mono, 48 kHz, 16-bit, `WAVEFORMATEXTENSIBLE`, front-center mask `0x4`, PCM subformat.
-- Builds a 2-channel, 48 kHz, 16-bit `WAVEFORMATEXTENSIBLE` candidate with front-left/front-right mask `0x3`.
-- Calls the original `IAudioClient::IsFormatSupported` on the same client. It substitutes the candidate only when the return is exactly `S_OK`; `S_FALSE`, errors, unknown formats, unknown RAW state, exclusive mode, missing flags, or a different endpoint all leave Phoenix's original format untouched.
-- Calls the original `IAudioClient::Initialize` with that candidate and only records it as applied if Initialize succeeds.
-- Leaves `IAudioClient::GetMixFormat` unchanged. The actual endpoint mix format, stream flags, share mode, RAW options, endpoint registry, device selection, drivers, and Equalizer APO configuration are not modified.
+## Build
 
-If the endpoint engine remains mono, Windows' shared-mode `AUTOCONVERTPCM` channel matrixer first maps the mono engine stream to the two-channel client format. In **Force 2-channel + pseudo-stereo** mode only, StereoStage copies each validated PCM16 packet into a preallocated thread-local buffer, applies processing to the copy, and returns that pointer to Phoenix. The borrowed WASAPI endpoint buffer is never written to. When the original Phoenix format was mono, it generates a subtle pseudo-stereo side signal using a short decorrelated high-passed delay. This is **not true microphone stereo**: it cannot recover independent left/right source information that was never captured. With centred balance, the side component is designed to cancel on mono fold-down, including during linked peak limiting. Disable the feature if it sounds phasey or unnatural.
-
-## Important limitations and safety
-
-This is an **experimental WASAPI Initialize-format adapter and capture-buffer detour**, not proof that the Discord voice stream is stereo. It changes the format pointer passed to Phoenix's `Initialize` call after Windows confirms support and, only in the explicit Force mode, substitutes a pointer to a processed owned packet copy returned from `GetBuffer`. Phoenix may also retain channel-count assumptions elsewhere in its internal code. The next test must establish that Initialize succeeds, capture packets are actually two-channel, the pointer substitution remains valid through Phoenix's `ReleaseBuffer` flow, Phoenix remains stable, and transmitted Opus is configured for two channels.
-
-### Opus hooks: 0.7.0 structural send-path attachment
-
-The 0.7.2 native module retains the 0.7.0 send-path resolver, which resolves and hooks the Phoenix send path from the loaded `discord_media_core.dll` `.text` section. It requires unique matches for:
-
-- `Conn::set_codecs` — the codec-selection structure's stereo-send byte at `selection + 0x58` is changed to `1` only when StereoStage is enabled and Force 2-channel mode is explicitly selected.
-- `OpusEncoder::new` — the constructor's `channel_mode` argument is changed to `1` only under the same explicit Force setting. In the matched Phoenix wrapper, this selects two Opus channels.
-- Embedded `opus_encoder_create` — the detour observes successful 48 kHz encoder creation and records the channel argument; existing Opus control settings are applied through the internally resolved `opus_encoder_ctl` address.
-- Embedded `opus_encode_float` — the detour is a pass-through observer. It records the returned packet's TOC byte and PCM L/R difference before returning to Phoenix; the capture layer remains the only PCM DSP stage.
-
-The resolver validates AMD64 PE32+ headers, locates an executable loaded `.text` section within `SizeOfImage`, requires exactly one match for each signature, and validates the call relationships and nearby function prologues before installing any of the four hooks. If a signature is absent or ambiguous, or if any hook operation fails, installation fails closed and partial hooks are detached. The exact active media DLL (SHA-256 `5669DDAD2E87F04F74E26F737AF5564F87681046E0F5C1386509C43DD98E4DA0`) and supplied backup DLL (`C824286D137B1337EF6012F5834D6629CEB762D4E3F1FFE3FDC4BDC910D559EF`) both produced one match for every target in the separate offline resolver check. See `diagnostics/Phoenix-2.0.101989-Opus-Resolution.txt`.
-
-The old `GetProcAddress("opus_*")` path cannot attach because neither media DLL exports those names; Opus 1.6.1 is instead embedded in the media core. The new internal hook ABI and constructor/codec offsets are based on the PhoenixStereo reference implementation and the current DLL's actual disassembly. They are not guaranteed stable across Phoenix updates. The resolver is **not** a cryptographic hash allowlist: it validates the loaded PE structure, unique patterns and call relationships. The two hashes above are the only images independently checked in this work. Do not reuse these signatures or addresses with another media DLL; every new build must be re-scanned and revalidated.
-
-**How to read the telemetry:** `phoenix.opusCreate48kStereo > 0` proves that the hooked Opus constructor successfully created a 48 kHz, two-channel encoder. `phoenix.opusPackets > 0` proves encode calls returned a packet. `phoenix.opusStereoTocPackets > 0` proves that the returned Opus packet TOC had its stereo bit set. `phoenix.opusDistinctLrPackets > 0` and a positive `lastInputLrDifferenceRatio` show that the PCM passed to the stereo encoder had different left/right content. These establish local outgoing Opus encoder output, not delivery across Discord's network or playback at the remote listener. The RFC 6716 TOC stereo flag is the `s` bit (bit 2); Opus can still choose mono or stereo according to the input, so encoder channel arguments alone are not the final packet proof.
-
-The Rust native module has **not been compiled or runtime-tested in this authoring environment** because no Rust toolchain is installed here. The signature resolver has been independently reproduced in Python against both supplied PE images, and the JavaScript plugin passes `node --check`; neither is a substitute for a Windows x64 build and live runtime test. The capture-buffer pointer substitution from 0.6.0 is still experimental. Preserve source channels is the default; do not enable Force mode until the new native DLL is built and its hook status is clean.
-
-Keep **Preserve source channels** selected if audio becomes distorted, Phoenix crashes, Initialize fails, or capture packets stop. Switch back to Preserve, disable StereoStage, and reconnect the voice channel. The plugin does not install a Windows APO and does not modify Equalizer APO's configuration. The target endpoint is the same GUID where the user's endpoint inventory found Equalizer APO registered; Phoenix's observed stream was shared-mode and non-RAW, so Windows system-effects processing remains eligible. This does not independently prove that Equalizer APO processed every packet.
-
-
-## Separate Phoenix DME research — voice fidelity capability
-
-The active Phoenix 2.0.101989 media DLL embeds a Rust request variant named `SetVoiceFidelityCaps` and a `VoiceFidelityCaps` structure with `max_sample_rate_hz` and `max_channel_count` fields. Discord's legacy MediaEngineStore type definitions separately document `setVoiceChannelCountCap(count)` (where 0 means no cap). These findings suggest that outgoing channel capability is configured through the media engine's fidelity-cap control, separately from the WASAPI capture format. They do **not** reveal the ABI of Phoenix's DME interface or prove that the legacy JavaScript store is exposed in Sunbird.
-
-The DLL's CodeView record identifies `discord_media_core.pdb`, GUID `{BBA2C0BC-D5D1-DF76-4C4C-44205044422E}`, age 1. The exact matching PDB lookup has already been attempted against Discord's public symbol server and returned HTTP 404; no PDB was retrieved. Do not repeat SymChk or rerun the same symbol fetch. The 0.7.0 Opus send-path resolver now targets `Conn::set_codecs`, `OpusEncoder::new`, and embedded Opus C functions through validated structural signatures. `SetVoiceFidelityCaps` remains a separate, unresolved DME capability path and is not needed for this first encoder-level check.
-
-No unknown DME vtable method is called. The 0.7.0 send-path hooks do not use `SetVoiceFidelityCaps`; they use the resolved codec-selection and Opus constructor path. The capture-format adapter and PCM processing remain separate from that capability control.
-
-## 0.7.2 final-stage pseudo-stereo fallback
-
-The user's successful v0.7.1 live run proved that Phoenix created 48 kHz two-channel Opus encoders and returned stereo-TOC packets, but the float PCM observed at `opus_encode_float` had `lastInputLrDifferenceRatio=0.000000` and `opusDistinctLrPackets=0`. Therefore the Opus stream was stereo-formatted but dual-mono at the encoder input.
-
-Version 0.7.2 adds a final-stage fallback at the already-validated `opus_encode_float` boundary. When Force 2-channel mode is enabled, the encoder is known to be stereo, and the actual interleaved float input is effectively dual-mono, StereoStage creates a restrained side signal from a 7 ms delayed, 300 Hz high-passed copy of the mid signal. It passes an owned thread-local scratch buffer to the original Opus encoder for that call. If the PCM already has meaningful left/right differences, it is passed through unchanged. This creates **pseudo-stereo**, not independent microphone stereo.
-
-New status fields: `opusPseudoStereoPackets` and `opusPseudoStereoFrames`. After speaking, these should rise together with `opusDistinctLrPackets` and `opusStereoTocPackets`. That proves distinct PCM reached local stereo Opus encoding. It does not prove encrypted network delivery or remote playback; test with a separate listener/recording.
-
-## Install / update on Windows
-
-Requirements: Windows x64, Discord Phoenix with Sunbird, Rust for the same Windows x64 MSVC target, and Microsoft C++ Build Tools / Windows SDK.
-
-1. Extract this project to `C:\Users\Admin\Desktop\StereoStage-Sunbird-Custom`, replacing the previous source files.
-2. Fully close Discord Phoenix.
-3. Open PowerShell in the project folder and run:
+1. Fully exit Discord Phoenix, including its tray process.
+2. Open PowerShell in the repository directory.
+3. Run:
 
    ```powershell
    Set-ExecutionPolicy -Scope Process Bypass
    .\scripts\Build-StereoStage.ps1
    ```
 
-   If runtime discovery fails, specify the active Sunbird folder:
+4. If automatic Sunbird runtime discovery does not find the correct location, pass it explicitly:
 
    ```powershell
    .\scripts\Build-StereoStage.ps1 -SunbirdHome "$env:LOCALAPPDATA\Discord\phoenix\sunbird"
    ```
 
-4. Install `dist\stereo-stage.js` through **User Settings → Sunbird → Plugins → Install from file**. Approve native permission only after reviewing the source.
-5. Enable StereoStage and select **Output channel mode → Force 2-channel + pseudo-stereo**. Start with stereo width at 50–75% if the effect is too pronounced.
-6. Fully restart Phoenix after installing the updated native DLL, then rejoin the voice channel after switching channel mode so Phoenix creates a new capture client.
-7. Open the Sunbird Console and click **Refresh native status**.
+5. The build produces the plugin bundle at `dist\stereo-stage.js` and caches the native DLL in the detected Sunbird native directory.
 
-## What to verify
+A successful Rust build is not by itself proof that Phoenix loaded the new native module. Confirm the build output, install the generated plugin bundle, restart Phoenix, and inspect native status.
 
-Inside the `wasapi` status object, check:
+## Install or update
 
-- `forceStereoModeEnabled`: `true`.
-- `initializeStereoRewriteAttempts`: increments for the target microphone.
-- `initializeStereoSupportHresult`: `0` means the same live client returned `S_OK` for the stereo PCM16 candidate.
-- `initializeStereoRewriteApplied`: increments only when Phoenix's actual `Initialize` call succeeds with the substituted 2-channel format.
-- `initializeOriginalChannels`: expected `1`.
-- `initializeSubmittedChannels`: expected `2` after substitution.
-- `channels`: expected `2` after successful initialization.
-- `initializeHresult`: `0` means `S_OK`.
-- `capturePacketChannels`: expected `2` after the capture service has been obtained.
-- `stereoCapturePackets`: should increase during active capture.
-- `captureDspActive`: should become `true` only after a validated PCM16 packet copy has actually been processed. It stays false in Preserve mode.
-- `captureDspPackets` and `captureDspFrames`: should increase while the microphone is active and unmuted.
-- `captureDspMonoPackets`: should increase for the validated mono-origin stream that has been rewritten to two channels.
-- `autoConvertPcm`: should remain `true`.
-- `rawProcessing`: should remain `not raw`.
-- `stereoRewriteReason`: explains why the candidate was or was not used.
+1. Fully close Phoenix.
+2. Build the project using the steps above.
+3. In Phoenix, open **User Settings → Sunbird → Plugins → Install from file**.
+4. Select `dist\stereo-stage.js` and approve native-code permission only after reviewing the source.
+5. Enable StereoStage.
+6. Fully restart Phoenix after installing or updating the native module.
+7. Rejoin the voice channel after changing channel mode so Phoenix creates a fresh capture client.
+8. Open the Sunbird console and refresh native status.
 
-A successful Initialize plus two-channel capture packets is evidence that Phoenix is receiving a two-channel capture client stream. Increasing `captureDspPackets` confirms that StereoStage processed owned PCM16 copies, but it still does not independently verify outgoing Opus/network stereo; that requires a further encoder/remote loopback test.
+## Suggested starting configuration
 
-## 0.7.2 outgoing Opus and pseudo-stereo verification
+For a mono microphone, a conservative voice starting point from the current receiver-side tests is:
 
-After the Windows x64 build succeeds, install the generated plugin, restart Phoenix and join a voice channel. Enable StereoStage, choose **Force 2-channel Opus + pseudo-stereo**, then speak into the microphone for several seconds. Refresh the native status. The `phoenix` object should show `ready: true`, `connSetCodecsHook: true`, and `opusEncoderNewHook: true`. Check these counters:
+| Setting | Starting value |
+|---|---:|
+| StereoStage | On |
+| Output channel mode | Force 2-channel |
+| Stereo Width | 25% |
+| Gain | 0 dB |
+| Balance | Center |
+| Limiter | On |
+| WASAPI mono side synthesis | Off in the current source design |
+| Opus-boundary pseudo-stereo | On |
 
-- `opusEncoderNewCalls` and `opusEncoderNewStereoRequests` — Phoenix codec construction is being seen, and the latter increments when StereoStage changes a mono request to stereo. `connSetCodecsCalls` and `connStereoSendWrites` report the upstream codec-selection change.
-- `opusCreate48kStereo` — successful 48 kHz two-channel encoder creations. It must be greater than zero for stereo Opus to be active.
-- `opusPackets` — successful Opus encode outputs. It should increase while speaking.
-- `opusStereoTocPackets` — successful packets whose Opus TOC stereo bit is set. This must increase; it is the decisive local packet-level stereo indicator.
-- `opusDistinctLrPackets` and `lastInputLrDifferenceRatio` — evidence that the PCM handed to the encoder contained distinct L/R samples, not only dual-mono.
-- `opusPseudoStereoPackets` and `opusPseudoStereoFrames` — successful packets/frames for which the final-stage pseudo-stereo fallback generated a delayed side signal because Phoenix's input was effectively dual-mono.
+The 25% value is a starting point, not a universally optimal setting. Test with speech and music that resemble your actual use. More width can sound more spacious but may also sound phasey, hollow or artificial. A mono fold-down should remain intelligible.
 
-`opusPackets > 0` together with `opusStereoTocPackets > 0` verifies stereo-coded Opus packets leaving Phoenix's local encoder path. It does not prove that Discord encrypted/transmitted them or that a remote client played them. A second listener or capture at the receiving end is required for that final network/remote confirmation.
+## Reading native status
 
-If `ready` is false, any hook flag is false, or `lastError` reports signature ambiguity, signature mismatch or hook rejection, stop and send the complete `phoenix` status object and `lastError`; do not try fixed offsets manually. If hooks are ready but `opusCreate48kStereo` remains zero after rejoining voice, send the counters and the latest console lines. If stereo TOC packets do not rise, switch back to **Preserve source channels** and disable StereoStage.
+### WASAPI fields
 
-## Rollback
+- `initializeStereoRewriteAttempts`: number of guarded rewrite attempts.
+- `initializeStereoSupportHresult`: `0` means the same live client accepted the exact candidate format with `S_OK`.
+- `initializeStereoRewriteApplied`: increments only when the actual `Initialize` call succeeds with the two-channel candidate.
+- `initializeOriginalChannels`: original Phoenix request; normally `1` for the mono-origin test setup.
+- `initializeSubmittedChannels`: channel count passed to `Initialize`; expected `2` after a successful rewrite.
+- `capturePacketChannels`: channel count of the captured client packet; expected `2` after successful setup.
+- `capturePackets` / `stereoCapturePackets`: observed capture activity.
+- `captureDspActive`, `captureDspPackets`, `captureDspFrames`: indicate that validated capture copies were actually processed.
+- `captureDspMonoPackets` and `captureDspStereoPackets`: classify the original source-channel context, not whether the resulting samples are identical.
+- `stereoRewriteReason`: explains why the format candidate was or was not used.
 
-If Phoenix audio stops working, becomes distorted, or Initialize fails, switch **Output channel mode** back to **Preserve source channels**, disable StereoStage, and reconnect to voice. If necessary, reinstall the previous 0.4 diagnostic JS/native build. Do not uninstall or reconfigure Equalizer APO as part of rollback.
+### Phoenix / Opus fields
+
+- `opusCreate48kStereo`: successful creation of 48 kHz two-channel Opus encoders observed by the hook.
+- `opusPackets`: encode calls that returned a packet.
+- `opusStereoTocPackets` / `opusMonoTocPackets`: packet TOC stereo/mono bit counts observed at the hooked encoder boundary.
+- `opusDistinctLrPackets`: returned packets whose PCM input had a measurable left/right difference.
+- `opusPseudoStereoPackets` / `opusPseudoStereoFrames`: packets and frames modified by the encoder-boundary fallback.
+- `lastInputLrDifferenceRatio`: left/right difference ratio for the most recently observed encode call; it is not a session average and can be zero on a quiet or identical final frame.
+
+Stereo encoder creation and a stereo TOC are local encoder evidence. A receiver-side recording is needed to verify that channel differences survive the voice path and playback. A WAV file being labelled stereo does not, by itself, establish meaningful stereo separation.
+
+## Validation notes
+
+The development tests used a separate receiver-side recording and a local WAV analysis script to measure L/R correlation and side-to-mid RMS. The tests showed:
+
+- With encoder-boundary pseudo-stereo disabled, the receiver recording was effectively dual-mono (L/R correlation approximately `0.9999996`; side-to-mid RMS approximately `-67.5 dB`).
+- With encoder-boundary pseudo-stereo enabled, receiver recordings contained measurable left/right separation (one 25% width sample measured correlation approximately `0.9657` and side-to-mid RMS approximately `-17.6 dB`; one 50% width integrated sample measured approximately `0.9451` and `-15.5 dB`).
+- These recordings used different captured audio and are not a controlled A/B quality comparison. The numbers demonstrate observed channel separation in those samples, not guaranteed performance or a natural stereo image.
+
+## Important limitations and recovery
+
+- Pseudo-stereo is synthetic. It cannot reconstruct independent left/right microphone signals that the physical source did not capture.
+- Phoenix hooks rely on internal implementation details and structural signatures. Phoenix updates can change these internals; a signature match is not a guarantee of ABI compatibility.
+- The WASAPI format substitution is deliberately guarded, but it is still an experimental compatibility technique. It should leave the original format untouched when its preconditions are not met or the exact candidate is not accepted.
+- Shared-mode `AUTOCONVERTPCM` and system audio processing remain part of the Windows capture path. The format rewrite does not change the endpoint's configured mix format, Windows device settings, drivers or Equalizer APO configuration.
+- Stereo TOC and encoder-side telemetry do not prove network delivery or remote playback. Verify with a separate receiving client and an actual recording.
+- The project is not affiliated with, endorsed by, or supported by Discord.
+
+If Phoenix crashes, capture stops, the sound becomes distorted, or the format rewrite fails, disable Force 2-channel / select Preserve source channels, disable StereoStage, and reconnect to voice. If necessary, fully exit and restart Phoenix.
+
+## Privacy and diagnostics
+
+Do not publish personal device identifiers, endpoint GUIDs, local usernames, private logs, crash dumps, recordings containing private conversations, or unredacted runtime paths in public issues. Redact these before attaching diagnostics.
+
+## Compatibility and versioning
+
+The plugin version shown by the native build is currently based on the `0.7.2` development line. Runtime changes and integration fixes may exist in a working tree before a formal version bump. Check the source and build notes in this repository rather than assuming that a version string alone identifies every experimental change.
+
+## License
+
+No license has been added yet. Unless a license file is added, the source remains under the copyright holder's default rights; do not assume permission to redistribute or reuse it.
