@@ -1027,7 +1027,6 @@ unsafe fn process_capture_pcm16_copy(
             ptr::copy_nonoverlapping(source_data, state.scratch.as_mut_ptr().cast::<u8>(), sample_count * std::mem::size_of::<i16>());
         }
 
-        let delay_len = state.delay_len.max(1);
         for frame in 0..frames as usize {
             let sample_index = frame * 2;
             let left_in = state.scratch[sample_index] as f32 / 32768.0;
