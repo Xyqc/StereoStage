@@ -125,7 +125,7 @@ These are encoder configuration readbacks, not a measure of the bitrate that eve
 
 ### Opus input and packet profile
 
-The 0.8.0 Phoenix status adds:
+The Opus status fields introduced in 0.8.0 include:
 
 - `opusPayloadPackets`, average/minimum/maximum packet bytes, and five packet-size bands: 3–31, 32–63, 64–127, 128–255, and 256+ bytes. No-transmit returns (two bytes or fewer) are counted separately and excluded from these bands.
 - Five per-frame input RMS bands: below -80 dBFS, -80 to -60 dBFS, -60 to -40 dBFS, -40 to -20 dBFS, and at/above -20 dBFS. These are measured from the float samples presented at the encode boundary.
