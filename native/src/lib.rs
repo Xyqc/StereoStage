@@ -114,7 +114,7 @@ static CREATE_HOOKED: AtomicBool = AtomicBool::new(false);
 static ENCODE_HOOKED: AtomicBool = AtomicBool::new(false); // opus_encode_float
 static MONO_ENCODERS: AtomicU64 = AtomicU64::new(0);
 static STEREO_ENCODERS: AtomicU64 = AtomicU64::new(0);
-static FORCED_ENCODERS: AtomicU64 = AtomicU64::new(0);
+static PSEUDO_STEREO_LAYOUT_BYPASS_CALLS: AtomicU64 = AtomicU64::new(0);
 static HOOK_ERROR: Mutex<String> = Mutex::new(String::new());
 static CREATE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ENCODE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -286,6 +286,16 @@ fn encoder_channels(encoder: *mut c_void) -> Option<(usize, usize)> {
     None
 }
 
+/// Only a natively-created stereo Opus layout is safe for interleaved stereo
+/// pseudo-width processing. Never infer PCM layout from the UI setting alone.
+fn stereo_pcm_layout_is_safe(source_channels: usize, encoded_channels: usize) -> bool {
+    source_channels == 2 && encoded_channels == 2
+}
+
+fn is_supported_opus_channel_count(channels: i32) -> bool {
+    channels == 1 || channels == 2
+}
+
 fn soft_limit(x: f32) -> f32 {
     if !x.is_finite() { return 0.0; }
     if x.abs() <= 0.8 { return x; }
@@ -440,6 +450,7 @@ pub unsafe extern "C" fn stereostage_reset_session_stats(_arg: *const u8, _len: 
     {
         wasapi::reset_session_stats();
         phoenix::reset_session_stats();
+        PSEUDO_STEREO_LAYOUT_BYPASS_CALLS.store(0, Ordering::Relaxed);
         reply(reply_fn, slot, "Session audio counters reset. Hook readiness and the last negotiated-format snapshot are retained; reconnect to voice for a fresh codec/capture window.");
     }
     #[cfg(not(windows))]
@@ -479,7 +490,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
     #[cfg(not(windows))]
     let phoenix_status = "{}".to_owned();
     let status = format!(
-        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.7.6 preserves the original WASAPI capture format. Force 2-channel mode tests only the version-checked Phoenix stereo-send selection and Opus send-path hooks. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{}}}",
+        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.7.7 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{}}}",
         env!("CARGO_PKG_VERSION"),
         cfg.enabled,
         CREATE_HOOKED.load(Ordering::Relaxed),
@@ -487,7 +498,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
         module,
         MONO_ENCODERS.load(Ordering::Relaxed),
         STEREO_ENCODERS.load(Ordering::Relaxed),
-        FORCED_ENCODERS.load(Ordering::Relaxed),
+        PSEUDO_STEREO_LAYOUT_BYPASS_CALLS.load(Ordering::Relaxed),
         cfg.force_stereo,
         DME_HOOKED.load(Ordering::Relaxed),
         dme_module,
@@ -617,16 +628,20 @@ unsafe extern "C" fn opus_encoder_create_detour(fs: i32, channels: i32, applicat
     let original: OpusEncoderCreate = unsafe { transmute(original_ptr) };
     let cfg = config();
     let is_voice_encoder = fs == 48_000 && (application == OPUS_APPLICATION_VOIP || application == OPUS_APPLICATION_AUDIO);
-    let encoded_channels = if cfg.enabled && cfg.force_stereo && is_voice_encoder && channels == 1 { 2 } else { channels.clamp(1, 2) };
-    let encoder = unsafe { original(fs, encoded_channels, application, error) };
+    // Preserve the caller's channel count at the low-level Opus constructor.
+    // Rewriting mono to stereo here can desynchronise an upstream wrapper that
+    // still prepares mono PCM. The higher-level OpusEncoder::new hook requests
+    // stereo before Phoenix chooses/allocates its PCM layout; this detour only
+    // observes the channel layout Opus actually receives.
+    let encoded_channels = channels;
+    let encoder = unsafe { original(fs, channels, application, error) };
     if !encoder.is_null() {
         phoenix::record_encoder_create(fs, channels, encoded_channels, application);
     }
-    if !encoder.is_null() && is_voice_encoder {
-        register_encoder(encoder, channels.clamp(1, 2), encoded_channels);
+    if !encoder.is_null() && is_voice_encoder && is_supported_opus_channel_count(channels) {
+        register_encoder(encoder, channels, encoded_channels);
         if channels == 1 { MONO_ENCODERS.fetch_add(1, Ordering::Relaxed); }
         if channels == 2 { STEREO_ENCODERS.fetch_add(1, Ordering::Relaxed); }
-        if channels == 1 && encoded_channels == 2 { FORCED_ENCODERS.fetch_add(1, Ordering::Relaxed); }
         if cfg.enabled { apply_opus_settings(encoder, encoded_channels, cfg); }
     }
     encoder
@@ -640,6 +655,16 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
     let cfg = config();
     let mut encoder_pcm = pcm;
     let mut used_pseudo_stereo = false;
+    let encoder_layout = encoder_channels(encoder);
+    let stereo_layout_safe = encoder_layout
+        .map(|(source, encoded)| stereo_pcm_layout_is_safe(source, encoded))
+        .unwrap_or(false);
+
+    if cfg.enabled && cfg.force_stereo && cfg.width > 0.0
+        && encoder_layout == Some((1, 1))
+    {
+        PSEUDO_STEREO_LAYOUT_BYPASS_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
 
     // Phoenix may create a true two-channel Opus encoder while its voice
     // processing stage still delivers dual-mono samples. Only in that case,
@@ -647,7 +672,7 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
     // boundary. This does not recover independent microphone channels.
     let result = if cfg.enabled && cfg.force_stereo && !pcm.is_null()
         && frame_size > 0 && (frame_size as usize) <= MAX_FRAME_SAMPLES
-        && encoder_channels(encoder).map(|(_, encoded)| encoded == 2).unwrap_or(false)
+        && stereo_layout_safe
         && ENABLE_OPUS_BOUNDARY_PSEUDO_STEREO
         && cfg.width > 0.0
     {
@@ -734,6 +759,22 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_native_stereo_pcm_layout_is_eligible_for_pseudo_stereo() {
+        assert!(stereo_pcm_layout_is_safe(2, 2));
+        assert!(!stereo_pcm_layout_is_safe(1, 1));
+        assert!(!stereo_pcm_layout_is_safe(1, 2));
+        assert!(!stereo_pcm_layout_is_safe(2, 1));
+    }
+
+    #[test]
+    fn only_mono_and_stereo_encoders_are_registered() {
+        assert!(is_supported_opus_channel_count(1));
+        assert!(is_supported_opus_channel_count(2));
+        assert!(!is_supported_opus_channel_count(0));
+        assert!(!is_supported_opus_channel_count(3));
+    }
 
     #[test]
     fn width_percent_defaults_to_100_and_normalizes() {

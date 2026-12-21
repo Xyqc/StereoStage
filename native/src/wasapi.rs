@@ -1,14 +1,12 @@
 //! WASAPI observer and opt-in Initialize-format adapter for StereoStage.
 //!
-//! Preserve mode is read-only. Force-stereo mode targets only the user's
-//! configured capture endpoint, only for shared/non-RAW/AutoConvertPCM streams,
-//! and only when the same IAudioClient reports S_OK for a guarded 48 kHz
-//! WAVEFORMATEXTENSIBLE stereo PCM16 candidate. The actual GetMixFormat result,
-//! stream flags, endpoint configuration, and Windows APO registrations remain
-//! unchanged. Windows performs the channel matrixing between the two-channel
-//! client stream and the mono endpoint mix format. The optional PCM processor
-//! gives Phoenix a thread-local owned copy of validated capture packets; it
-//! never writes into the borrowed endpoint buffer.
+//! Diagnostic 0.7.7 preserves Phoenix's original WASAPI capture format in
+//! both channel modes. The experimental mono-to-stereo Initialize substitution
+//! is compile-time disabled; the older guarded candidate path remains in the
+//! source for reference only. The capture hook observes packet flags and keeps
+//! mono-origin samples untouched. For supported stereo-origin PCM16 clients,
+//! optional processing uses a thread-local owned copy and never writes into
+//! the borrowed endpoint buffer.
 
 #![cfg(windows)]
 
@@ -42,7 +40,9 @@ const AUDCLNT_STREAMOPTIONS_RAW: u32 = 0x0000_0001;
 const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
 const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
 const AUDCLNT_SHAREMODE_EXCLUSIVE: u32 = 1;
+const AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY: u32 = 0x0000_0001;
 const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x0000_0002;
+const AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR: u32 = 0x0000_0004;
 const TARGET_CAPTURE_ENDPOINT: &str = "{91c8cf5c-0c32-4bed-9ffc-10c595e09d01}";
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
@@ -120,6 +120,9 @@ static CAPTURE_DEVICE_ACTIVATIONS: AtomicU64 = AtomicU64::new(0);
 static RENDER_DEVICE_ACTIVATIONS: AtomicU64 = AtomicU64::new(0);
 static CLIENT_INIT_CALLS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_PACKETS: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_SILENT_PACKETS: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_DISCONTINUITY_PACKETS: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_TIMESTAMP_ERROR_PACKETS: AtomicU64 = AtomicU64::new(0);
 static LAST_CAPTURE_FRAMES: AtomicU32 = AtomicU32::new(0);
 static LAST_CAPTURE_FLAGS: AtomicU32 = AtomicU32::new(0);
 
@@ -464,6 +467,9 @@ pub(crate) fn reset_session_stats() {
     CLIENT3_SHARED_INIT_DETOUR_CALLS.store(0, Ordering::Relaxed);
     CAPTURE_GET_BUFFER_DETOUR_CALLS.store(0, Ordering::Relaxed);
     CAPTURE_PACKETS.store(0, Ordering::Relaxed);
+    CAPTURE_SILENT_PACKETS.store(0, Ordering::Relaxed);
+    CAPTURE_DISCONTINUITY_PACKETS.store(0, Ordering::Relaxed);
+    CAPTURE_TIMESTAMP_ERROR_PACKETS.store(0, Ordering::Relaxed);
     LAST_CAPTURE_FRAMES.store(0, Ordering::Relaxed);
     LAST_CAPTURE_FLAGS.store(0, Ordering::Relaxed);
 }
@@ -484,7 +490,7 @@ pub(crate) fn status_json() -> String {
     let activation_iid = json_escape(&snapshot.last_activation_iid);
     let rewrite_reason = json_escape(&snapshot.stereo_rewrite_reason);
     format!(
-        "{{\"coCreateHook\":{},\"activateAudioInterfaceAsyncHook\":{},\"enumeratorHook\":{},\"deviceActivateHook\":{},\"audioClientInitializeHook\":{},\"audioClientMixFormatHook\":{},\"audioClientIsFormatSupportedHook\":{},\"audioClientGetServiceHook\":{},\"audioClient2SetClientPropertiesHook\":{},\"audioClient3SharedInitHook\":{},\"captureGetBufferHook\":{},\"coCreateCalls\":{},\"asyncActivateCalls\":{},\"enumeratorCalls\":{},\"deviceActivations\":{},\"captureDeviceActivations\":{},\"renderDeviceActivations\":{},\"initializeCalls\":{},\"initializeDetourCalls\":{},\"initializeHookTargets\":{},\"initializeSharedDetourCalls\":{},\"initializeSharedHookTargets\":{},\"captureGetBufferDetourCalls\":{},\"captureGetBufferHookTargets\":{},\"capturePackets\":{},\"lastCaptureFrames\":{},\"lastCaptureFlags\":{},\"endpointId\":\"{}\",\"dataFlow\":\"{}\",\"shareMode\":\"{}\",\"streamFlags\":\"0x{:08x}\",\"autoConvertPcm\":{},\"formatTag\":{},\"channels\":{},\"sampleRate\":{},\"bitsPerSample\":{},\"blockAlign\":{},\"avgBytesPerSec\":{},\"channelMask\":\"0x{:08x}\",\"clientOptions\":{},\"audioCategory\":{},\"rawProcessing\":\"{}\",\"initializeHresult\":{},\"mixChannels\":{},\"mixSampleRate\":{},\"formatQueryChannels\":{},\"formatQueryShareMode\":\"{}\",\"formatQueryHresult\":{},\"activationPath\":\"{}\",\"activationIid\":\"{}\",\"forceStereoModeEnabled\":{},\"stereoFormatRewriteEnabled\":{},\"initializeStereoRewriteAttempts\":{},\"initializeStereoRewriteApplied\":{},\"initializeStereoSupportHresult\":{},\"initializeOriginalChannels\":{},\"initializeSubmittedChannels\":{},\"capturePacketChannels\":{},\"stereoCapturePackets\":{},\"captureDspActive\":{},\"captureDspUsesCopy\":true,\"captureDspPackets\":{},\"captureDspFrames\":{},\"captureDspMonoPackets\":{},\"captureDspStereoPackets\":{},\"captureMonoPassthroughPackets\":{},\"stereoRewriteReason\":\"{}\"}}",
+        "{{\"coCreateHook\":{},\"activateAudioInterfaceAsyncHook\":{},\"enumeratorHook\":{},\"deviceActivateHook\":{},\"audioClientInitializeHook\":{},\"audioClientMixFormatHook\":{},\"audioClientIsFormatSupportedHook\":{},\"audioClientGetServiceHook\":{},\"audioClient2SetClientPropertiesHook\":{},\"audioClient3SharedInitHook\":{},\"captureGetBufferHook\":{},\"coCreateCalls\":{},\"asyncActivateCalls\":{},\"enumeratorCalls\":{},\"deviceActivations\":{},\"captureDeviceActivations\":{},\"renderDeviceActivations\":{},\"initializeCalls\":{},\"initializeDetourCalls\":{},\"initializeHookTargets\":{},\"initializeSharedDetourCalls\":{},\"initializeSharedHookTargets\":{},\"captureGetBufferDetourCalls\":{},\"captureGetBufferHookTargets\":{},\"capturePackets\":{},\"captureSilentPackets\":{},\"captureDiscontinuityPackets\":{},\"captureTimestampErrorPackets\":{},\"lastCaptureFrames\":{},\"lastCaptureFlags\":{},\"endpointId\":\"{}\",\"dataFlow\":\"{}\",\"shareMode\":\"{}\",\"streamFlags\":\"0x{:08x}\",\"autoConvertPcm\":{},\"formatTag\":{},\"channels\":{},\"sampleRate\":{},\"bitsPerSample\":{},\"blockAlign\":{},\"avgBytesPerSec\":{},\"channelMask\":\"0x{:08x}\",\"clientOptions\":{},\"audioCategory\":{},\"rawProcessing\":\"{}\",\"initializeHresult\":{},\"mixChannels\":{},\"mixSampleRate\":{},\"formatQueryChannels\":{},\"formatQueryShareMode\":\"{}\",\"formatQueryHresult\":{},\"activationPath\":\"{}\",\"activationIid\":\"{}\",\"forceStereoModeEnabled\":{},\"stereoFormatRewriteEnabled\":{},\"initializeStereoRewriteAttempts\":{},\"initializeStereoRewriteApplied\":{},\"initializeStereoSupportHresult\":{},\"initializeOriginalChannels\":{},\"initializeSubmittedChannels\":{},\"capturePacketChannels\":{},\"stereoCapturePackets\":{},\"captureDspActive\":{},\"captureDspUsesCopy\":true,\"captureDspPackets\":{},\"captureDspFrames\":{},\"captureDspMonoPackets\":{},\"captureDspStereoPackets\":{},\"captureMonoPassthroughPackets\":{},\"stereoRewriteReason\":\"{}\"}}",
         CO_CREATE_HOOKED.load(Ordering::Relaxed),
         ACTIVATE_ASYNC_HOOKED.load(Ordering::Relaxed),
         ENUM_HOOKED.load(Ordering::Relaxed),
@@ -510,6 +516,9 @@ pub(crate) fn status_json() -> String {
         CAPTURE_GET_BUFFER_DETOUR_CALLS.load(Ordering::Relaxed),
         vtable_hook_target_count(capture_get_buffer_detour as *const ()),
         CAPTURE_PACKETS.load(Ordering::Relaxed),
+        CAPTURE_SILENT_PACKETS.load(Ordering::Relaxed),
+        CAPTURE_DISCONTINUITY_PACKETS.load(Ordering::Relaxed),
+        CAPTURE_TIMESTAMP_ERROR_PACKETS.load(Ordering::Relaxed),
         LAST_CAPTURE_FRAMES.load(Ordering::Relaxed),
         LAST_CAPTURE_FLAGS.load(Ordering::Relaxed),
         endpoint, flow, share,
@@ -1209,6 +1218,15 @@ unsafe extern "system" fn capture_get_buffer_detour(this: *mut c_void, data: *mu
             }
             let frame_count = if frames.is_null() { 0 } else { unsafe { *frames } };
             let buffer_flags = if flags.is_null() { 0 } else { unsafe { *flags } };
+            if (buffer_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 {
+                CAPTURE_SILENT_PACKETS.fetch_add(1, Ordering::Relaxed);
+            }
+            if (buffer_flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0 {
+                CAPTURE_DISCONTINUITY_PACKETS.fetch_add(1, Ordering::Relaxed);
+            }
+            if (buffer_flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0 {
+                CAPTURE_TIMESTAMP_ERROR_PACKETS.fetch_add(1, Ordering::Relaxed);
+            }
             let buffer = if data.is_null() { ptr::null_mut() } else { unsafe { *data } };
             LAST_CAPTURE_FRAMES.store(frame_count, Ordering::Relaxed);
             LAST_CAPTURE_FLAGS.store(buffer_flags, Ordering::Relaxed);

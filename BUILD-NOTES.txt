@@ -1,8 +1,26 @@
-StereoStage 0.7.6 — receiver-verified width defaults
-===========================================
+StereoStage 0.7.7 — Opus encoder-layout safety
+=============================================
 
 Status
 ------
+The 0.7.7 source on this branch is a safety-focused change and has not yet been
+built or runtime-tested on the Windows host. The preceding 0.7.6 baseline was
+built and tested on Windows x64 against Phoenix 2.0.101989.
+
+0.7.7 changes:
+- The low-level opus_encoder_create detour preserves the exact channel count
+  passed by Phoenix instead of silently changing a mono request to stereo.
+- The high-level OpusEncoder::new hook remains responsible for requesting stereo
+  before the upstream wrapper allocates/prepares its PCM input.
+- Encoder registration records only Opus-supported mono/stereo channel layouts.
+- Pseudo-stereo DSP and L/R telemetry require both the original low-level create
+  request and the registered encoder layout to be stereo (2/2).
+- Add pseudoStereoLayoutBypassCalls telemetry for known mono-layout encoders
+  that are left untouched while Force 2-channel is active.
+- Add two unit tests for supported Opus channel counts and safe stereo-layout gating; expected suite total is six tests.
+- Count WASAPI silent, data-discontinuity and timestamp-error capture flags without
+  modifying packet samples.
+
 The 0.7.6 source was built successfully by the project maintainer on Windows
 x64 against Discord Phoenix 2.0.101989. Four Rust unit tests passed, the release
 DLL was cached and SHA-256 verified, and runtime telemetry confirmed the
@@ -32,11 +50,12 @@ Phoenix/Opus hooks were ready with the original mono WASAPI capture format.
   is not established. Keep the DSP unchanged pending controlled source/receive
   comparisons; do not infer a code regression from these different recordings.
 
-The 0.7.6 source sets the width default to 100% and preserves the original WASAPI
-capture format. Its receiver-side captures show repeatable channel separation
-without clipping. The tested Opus path is working; further work should focus on
-better signal-path telemetry and input-layout safety, not changing the current
-DSP coefficients without additional evidence.
+The 0.7.6 baseline sets the width default to 100% and preserves the original
+WASAPI capture format. Its receiver-side captures show repeatable channel
+separation without clipping. Version 0.7.7 keeps those DSP coefficients and adds
+an explicit guard around the PCM channel-layout assumptions. The 0.7.7 source
+still requires Windows build, unit tests, Phoenix runtime telemetry and a new
+receiver-side WAV test before it can be considered validated.
 
 Architecture
 ------------
@@ -71,8 +90,10 @@ Maintenance and validation changes in 0.7.3–0.7.6
 - Add a Reset session statistics action. It resets capture/Initialize and
   Phoenix/Opus activity counters, but leaves hook readiness and the last
   negotiated-format snapshot intact.
-- Set the default stereo width to 100%, based on the latest receiver-side
-  width sweep; retain the full 0–200% user adjustment range.
+- Set the default stereo width to 100%, based on the receiver-side width sweep;
+  retain the full 0–200% user adjustment range.
+- 0.7.7: preserve the channel count at the low-level Opus constructor and only
+  inspect/process PCM as stereo when both registered channel counts are 2.
 
 Build and install
 -----------------
@@ -112,7 +133,10 @@ For a fresh test window:
 7. Record on a separate receiving client and analyze the actual WAV.
 
 Key telemetry:
-- initializeStereoRewriteApplied: always expected to remain zero in diagnostic 0.7.6; the WASAPI format rewrite is disabled.
+- initializeStereoRewriteApplied: always expected to remain zero in diagnostic 0.7.7; the WASAPI format rewrite is disabled.
+- captureSilentPackets: target WASAPI packets marked silent.
+- captureDiscontinuityPackets: target WASAPI packets flagged as discontinuous.
+- captureTimestampErrorPackets: target WASAPI packets with uncertain timestamps.
 - captureDspPackets: number of owned capture copies returned to Phoenix.
 - opusCreate48kStereo: observed successful stereo encoder creations.
 - opusStereoTocPackets: returned packets whose TOC indicates stereo coding.
@@ -121,6 +145,12 @@ Key telemetry:
   encoder-boundary pseudo-stereo fallback.
 - lastInputLrDifferenceRatio: the most recent encode-call ratio, not a session
   average.
+- pseudoStereoLayoutBypassCalls: encode calls skipped because the registered
+  encoder was created with a mono input layout. This should remain zero in the
+  normal Phoenix stereo path previously validated at 0.7.6; a nonzero count
+  means a mono-layout encoder was safely left untouched.
+- forcedMonoToStereo: retained for status compatibility and fixed at zero; the
+  low-level Opus constructor no longer changes the caller's channel count.
 
 Limitations
 -----------
