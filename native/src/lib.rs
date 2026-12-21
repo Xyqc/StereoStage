@@ -667,7 +667,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
     let phoenix_status = "{}".to_owned();
     let opus_ctl_status = opus_ctl_status_json();
     let status = format!(
-        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.7.9 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
+        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"forceStereoSetting\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.8.0 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
         env!("CARGO_PKG_VERSION"),
         cfg.enabled,
         CREATE_HOOKED.load(Ordering::Relaxed),
@@ -1044,6 +1044,29 @@ mod tests {
     fn payload_bitrate_handles_empty_or_uninitialized_windows() {
         assert_eq!(phoenix::payload_bitrate_bps(0, 960), 0);
         assert_eq!(phoenix::payload_bitrate_bps(1_280, 0), 0);
+    }
+
+    #[test]
+    fn opus_input_level_buckets_use_documented_dbfs_thresholds() {
+        assert_eq!(phoenix::input_level_bucket(0.000099), 0); // below -80 dBFS
+        assert_eq!(phoenix::input_level_bucket(0.0001), 1);   // -80 to -60 dBFS
+        assert_eq!(phoenix::input_level_bucket(0.001), 2);    // -60 to -40 dBFS
+        assert_eq!(phoenix::input_level_bucket(0.01), 3);     // -40 to -20 dBFS
+        assert_eq!(phoenix::input_level_bucket(0.1), 4);      // at/above -20 dBFS
+        assert_eq!(phoenix::input_level_bucket(f64::NAN), 0);
+    }
+
+    #[test]
+    fn opus_payload_size_buckets_cover_packet_boundaries() {
+        assert_eq!(phoenix::payload_size_bucket(3), 0);
+        assert_eq!(phoenix::payload_size_bucket(31), 0);
+        assert_eq!(phoenix::payload_size_bucket(32), 1);
+        assert_eq!(phoenix::payload_size_bucket(63), 1);
+        assert_eq!(phoenix::payload_size_bucket(64), 2);
+        assert_eq!(phoenix::payload_size_bucket(127), 2);
+        assert_eq!(phoenix::payload_size_bucket(128), 3);
+        assert_eq!(phoenix::payload_size_bucket(255), 3);
+        assert_eq!(phoenix::payload_size_bucket(256), 4);
     }
 
 }
