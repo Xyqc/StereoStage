@@ -22,7 +22,7 @@ The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASA
 
 - Sunbird JavaScript plugin and Rust native module.
 - Explicit Preserve source channels and Force 2-channel modes.
-- WASAPI capture-format observation with source-format preservation in diagnostic build 0.7.9.
+- WASAPI capture-format observation with source-format preservation in diagnostic build 0.8.0.
 - Copy-backed PCM16 capture processing; the borrowed WASAPI endpoint buffer is not modified.
 - Gain, balance, width and linked peak limiting for supported capture processing.
 - Phoenix codec-selection and embedded Opus hooks using structural signature validation.
@@ -94,7 +94,7 @@ For a mono microphone, a conservative voice starting point from the current rece
 ### WASAPI fields
 
 - `initializeStereoRewriteAttempts`: number of guarded rewrite attempts.
-- `initializeStereoSupportHresult`: historical diagnostic field; no format-support rewrite query is made in the current 0.7.9 build.
+- `initializeStereoSupportHresult`: historical diagnostic field; no format-support rewrite query is made in the current 0.8.0 build.
 - `initializeStereoRewriteApplied`: expected to remain `0` in 0.7.9 because WASAPI format substitution is disabled.
 - `initializeOriginalChannels`: original Phoenix request; normally `1` for the mono-origin test setup.
 - `initializeSubmittedChannels`: remains the original Phoenix-requested channel count in 0.7.9.
@@ -154,7 +154,7 @@ This is a local encoder-output estimate, not the bitrate seen by a remote receiv
 - `Reset session statistics`: clears capture/Initialize and Phoenix/Opus activity counters while retaining hook readiness and the last negotiated-format snapshot. Reconnect to voice after resetting when you want a fresh codec-selection and capture-initialization window.
 - `opusPseudoStereoPackets` / `opusPseudoStereoFrames`: packets and frames modified by the encoder-boundary fallback.
 - `pseudoStereoLayoutBypassCalls`: calls bypassed because the known encoder was created with a mono PCM layout while Force 2-channel was active.
-- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in 0.7.9; the low-level Opus constructor no longer changes its caller's channel count.
+- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in 0.8.0; the low-level Opus constructor no longer changes its caller's channel count.
 - `lastInputLrDifferenceRatio`: left/right difference ratio for the most recently observed encode call; it is not a session average and can be zero on a quiet or identical final frame.
 
 Stereo encoder creation and a stereo TOC are local encoder evidence. A receiver-side recording is needed to verify that channel differences survive the voice path and playback. A WAV file being labelled stereo does not, by itself, establish meaningful stereo separation.
