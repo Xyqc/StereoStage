@@ -469,12 +469,12 @@ pub(super) fn record_encode(encoder: *mut c_void, pcm: *const f32, frame_size: i
         // Opus returns the payload byte length and frame_size is samples per
         // channel. Accumulate against the successfully encoded audio duration.
         ENCODED_INPUT_SAMPLES_PER_CHANNEL.fetch_add(frame_size as u64, Ordering::Relaxed);
-        if result > 0 {
+        // Opus documents returns of 2 bytes or less as frames that do not
+        // need to be transmitted. Exclude those bytes from the payload-rate
+        // numerator while retaining their audio duration in the denominator.
+        if result > 2 {
             ENCODED_PAYLOAD_BYTES.fetch_add(result as u64, Ordering::Relaxed);
-        }
-        // Opus documents payload returns of 2 bytes or less as frames that
-        // do not need to be transmitted (for example, DTX/silence markers).
-        if result <= 2 {
+        } else {
             ENCODE_NO_TRANSMIT_FRAMES.fetch_add(1, Ordering::Relaxed);
         }
     }
