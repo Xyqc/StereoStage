@@ -12,11 +12,11 @@ The current development configuration uses the following path:
 
 1. **Sunbird plugin UI** exposes the StereoStage controls and native status.
 2. **Guarded WASAPI format adapter** observes the target microphone capture client. In explicit Force 2-channel mode, it only attempts the mono-to-stereo client-format substitution for the narrowly validated shared-mode, non-RAW, `AUTOCONVERTPCM` case. It asks the same `IAudioClient` whether the exact stereo PCM16 format is supported and changes the `Initialize` format only when that query returns `S_OK`.
-3. **WASAPI capture copy path** copies validated PCM16 capture packets into an owned buffer before returning the processed copy to Phoenix. It does not write into the borrowed endpoint buffer. For mono-origin input, the current design does not synthesize a side signal at this stage; genuine stereo input is preserved and can receive the configured gain, balance, width and linked limiting.
+3. **WASAPI capture copy path** leaves mono-origin capture packets untouched. For genuine stereo-origin PCM16 capture, it can copy packets into an owned buffer for optional gain, balance, width and linked limiting. It does not write into the borrowed endpoint buffer.
 4. **Phoenix send-path hooks** request stereo send selection and a two-channel Opus encoder in Force 2-channel mode. The resolver targets the embedded Opus implementation in `discord_media_core.dll`; it does not depend on a separate `opus.dll` export.
 5. **Opus-boundary pseudo-stereo fallback** checks the interleaved float PCM immediately before `opus_encode_float`. If the encoder is known to be stereo and the input is effectively dual-mono, it creates a low-level delayed/high-passed side signal in an owned per-thread scratch buffer. If meaningful left/right differences are already present, the input passes through unchanged.
 
-The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASAPI copy path does not synthesize a side signal for mono-origin input; it preserves genuine stereo side content and applies gain, balance, width and linked limiting where appropriate. Keeping mono side synthesis at one boundary avoids cascading two decorrelators.
+The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASAPI capture path does not modify mono-origin input at all; it only processes genuine stereo-origin capture. Mono-origin pseudo-stereo is synthesized solely at the Opus encoder boundary. Keeping mono side synthesis at one boundary avoids cascading two decorrelators.
 
 ## Features
 
