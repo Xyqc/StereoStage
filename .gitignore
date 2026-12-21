@@ -1,4 +1,5 @@
 ﻿# Rust build output
+/dist/
 /target/
 /native/target/
 
