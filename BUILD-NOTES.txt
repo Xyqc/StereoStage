@@ -10,8 +10,9 @@ confirmed Phoenix/Opus runtime telemetry on Windows x64 against Phoenix 2.0.1019
 Version 0.7.6 remains the last version with documented receiver-side WAV validation.
 
 0.7.9 changes:
-- Aggregate positive Opus payload return bytes and successfully encoded samples per
-  channel for registered 48 kHz voice encoders.
+- Aggregate Opus payload return bytes greater than two and successfully encoded
+  samples per channel for registered 48 kHz voice encoders. The smaller return
+  values are excluded from payload bytes because they do not need transmission.
 - Calculate a local average payload bitrate in bits/s using 48 kHz sample duration.
 - Count frames returning two bytes or fewer separately, because Opus documents
   these frames as not needing transmission; also count negative encode returns.
