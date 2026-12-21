@@ -28,7 +28,7 @@ const settings = phoenix.settings.define({
   enabled: {
     type: "switch",
     title: "Enable StereoStage",
-    description: "Enables the native Phoenix/WASAPI and Opus encoder adapter. Validated capture packets are processed on an owned copy; if Phoenix later presents dual-mono PCM to a stereo Opus encoder, a restrained final-stage pseudo-stereo side signal is added there. No endpoint or Equalizer APO settings are changed.",
+    description: "Enables the native Phoenix/WASAPI and Opus encoder adapter. Mono-origin WASAPI capture packets pass through untouched. Only genuine stereo capture can receive optional gain, balance and linked limiting on an owned copy; if Phoenix later presents dual-mono PCM to a stereo Opus encoder, a restrained final-stage pseudo-stereo side signal is added there. No endpoint or Equalizer APO settings are changed.",
     default: false,
     onChange: () => requestApply(),
   },
@@ -73,7 +73,7 @@ const settings = phoenix.settings.define({
   gainDb: {
     type: "number",
     title: "Microphone gain (dB)",
-    description: "Live PCM16 capture gain in dB. Applies to the configured microphone after successful stereo capture initialization.",
+    description: "Live PCM16 capture gain in dB. Applies only to genuine stereo-origin capture; mono-origin capture is left untouched.",
     min: -12,
     max: 18,
     step: 0.5,
@@ -93,7 +93,7 @@ const settings = phoenix.settings.define({
   balance: {
     type: "number",
     title: "Left / right balance",
-    description: "Live left/right level balance applied to the microphone capture buffer.",
+    description: "Live left/right level balance applied only to genuine stereo-origin capture buffers. Mono-origin capture is left untouched.",
     min: -100,
     max: 100,
     step: 1,
@@ -103,7 +103,7 @@ const settings = phoenix.settings.define({
   limiter: {
     type: "switch",
     title: "Soft peak limiter",
-    description: "Applies a soft saturation limiter to the processed microphone capture samples.",
+    description: "Applies a soft saturation limiter only to genuine stereo-origin capture samples. Mono-origin capture is left untouched.",
     default: true,
     onChange: () => requestApply(),
   },
