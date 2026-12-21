@@ -417,6 +417,30 @@ unsafe extern "C" fn conn_set_codecs_detour(conn: *mut u8, selection: *mut u8, a
     unsafe { original(conn, selection, a3, a4, a5); }
 }
 
+/// Reset voice-send activity counters for a controlled receiver-side test.
+/// Hook readiness and resolved addresses are intentionally left untouched.
+pub(super) fn reset_session_stats() {
+    CONN_CALLS.store(0, Ordering::Relaxed);
+    CONN_STEREO_WRITES.store(0, Ordering::Relaxed);
+    NEW_CALLS.store(0, Ordering::Relaxed);
+    NEW_STEREO_REQUESTS.store(0, Ordering::Relaxed);
+    CREATE_48K_MONO.store(0, Ordering::Relaxed);
+    CREATE_48K_STEREO.store(0, Ordering::Relaxed);
+    ENCODE_CALLS.store(0, Ordering::Relaxed);
+    ENCODE_PACKETS.store(0, Ordering::Relaxed);
+    TOC_STEREO_PACKETS.store(0, Ordering::Relaxed);
+    TOC_MONO_PACKETS.store(0, Ordering::Relaxed);
+    DISTINCT_LR_PACKETS.store(0, Ordering::Relaxed);
+    PSEUDO_STEREO_PACKETS.store(0, Ordering::Relaxed);
+    PSEUDO_STEREO_FRAMES.store(0, Ordering::Relaxed);
+    LAST_CREATE_CHANNELS.store(0, Ordering::Relaxed);
+    LAST_CREATE_APP.store(0, Ordering::Relaxed);
+    LAST_FRAME_SIZE.store(0, Ordering::Relaxed);
+    LAST_PACKET_BYTES.store(0, Ordering::Relaxed);
+    LAST_TOC.store(0, Ordering::Relaxed);
+    LAST_LR_DIFF_RATIO_BITS.store(0f32.to_bits() as usize, Ordering::Relaxed);
+}
+
 pub(super) fn record_encoder_create(fs: i32, _requested_channels: i32, encoded_channels: i32, application: i32) {
     if fs == 48_000 && (application == OPUS_APPLICATION_VOIP || application == OPUS_APPLICATION_AUDIO) {
         if encoded_channels == 1 { CREATE_48K_MONO.fetch_add(1, Ordering::Relaxed); }
