@@ -18,6 +18,8 @@ built and tested on Windows x64 against Phoenix 2.0.101989.
 - Add pseudoStereoLayoutBypassCalls telemetry for known mono-layout encoders
   that are left untouched while Force 2-channel is active.
 - Add unit tests for supported Opus channel counts and safe stereo-layout gating.
+- Count WASAPI silent, data-discontinuity and timestamp-error capture flags without
+  modifying packet samples.
 
 The 0.7.6 source was built successfully by the project maintainer on Windows
 x64 against Discord Phoenix 2.0.101989. Four Rust unit tests passed, the release
@@ -132,6 +134,9 @@ For a fresh test window:
 
 Key telemetry:
 - initializeStereoRewriteApplied: always expected to remain zero in diagnostic 0.7.7; the WASAPI format rewrite is disabled.
+- captureSilentPackets: target WASAPI packets marked silent.
+- captureDiscontinuityPackets: target WASAPI packets flagged as discontinuous.
+- captureTimestampErrorPackets: target WASAPI packets with uncertain timestamps.
 - captureDspPackets: number of owned capture copies returned to Phoenix.
 - opusCreate48kStereo: observed successful stereo encoder creations.
 - opusStereoTocPackets: returned packets whose TOC indicates stereo coding.
