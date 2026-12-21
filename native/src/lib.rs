@@ -144,6 +144,15 @@ impl OpusFloatDspState {
         self.reset_filter_state(algorithm);
         self.scratch.clear();
     }
+
+    #[inline]
+    fn diffuse_side_sample(&mut self, mid: f32, alpha: f32) -> f32 {
+        let highpass = mid - self.diffuse_previous_input
+            + alpha * self.diffuse_highpass_state;
+        self.diffuse_previous_input = mid;
+        self.diffuse_highpass_state = highpass;
+        self.diffuser.process(highpass)
+    }
 }
 
 #[cfg(windows)]
@@ -978,11 +987,7 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
                         // a 300 Hz one-pole high-pass then four serial all-pass
                         // diffusers. Bass remains centered; no single fixed
                         // Haas-delay echo is introduced.
-                        let highpass = mid - state.diffuse_previous_input
-                            + alpha * state.diffuse_highpass_state;
-                        state.diffuse_previous_input = mid;
-                        state.diffuse_highpass_state = highpass;
-                        let diffuse = state.diffuser.process(highpass);
+                        let diffuse = state.diffuse_side_sample(mid, alpha);
                         let fade = if state.diffuse_fade_remaining > 0 {
                             let remaining = state.diffuse_fade_remaining;
                             state.diffuse_fade_remaining -= 1;
@@ -1020,6 +1025,26 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
                 used_pseudo_stereo = true;
                 unsafe { original(encoder, encoder_pcm, frame_size, data, max_data_bytes) }
             } else {
+                // Keep diffuse filter history synchronized during quiet or
+                // already-stereo frames, but always pass those PCM frames to
+                // Opus byte-for-byte unchanged. Reset after non-finite input
+                // so bad samples cannot poison recursive all-pass state.
+                if cfg.stereo_algorithm == 1 {
+                    if all_samples_finite {
+                        let alpha = (-2.0 * std::f32::consts::PI * 300.0 / 48_000.0).exp();
+                        for frame in 0..frames {
+                            let left = unsafe { *pcm.add(frame * 2) };
+                            let right = unsafe { *pcm.add(frame * 2 + 1) };
+                            let mid = (left + right) * 0.5;
+                            let _ = state.diffuse_side_sample(mid, alpha);
+                        }
+                    } else {
+                        state.diffuser.reset();
+                        state.diffuse_previous_input = 0.0;
+                        state.diffuse_highpass_state = 0.0;
+                        state.diffuse_fade_remaining = DIFFUSE_MODE_FADE_SAMPLES;
+                    }
+                }
                 unsafe { original(encoder, pcm, frame_size, data, max_data_bytes) }
             }
         })
