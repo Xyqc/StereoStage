@@ -79,6 +79,7 @@ static CAPTURE_DSP_PACKETS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_DSP_FRAMES: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_DSP_MONO_PACKETS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_DSP_STEREO_PACKETS: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_MONO_PASSTHROUGH_PACKETS: AtomicU64 = AtomicU64::new(0);
 
 static CO_CREATE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ACTIVATE_ASYNC_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -455,6 +456,7 @@ pub(crate) fn reset_session_stats() {
     CAPTURE_DSP_FRAMES.store(0, Ordering::Relaxed);
     CAPTURE_DSP_MONO_PACKETS.store(0, Ordering::Relaxed);
     CAPTURE_DSP_STEREO_PACKETS.store(0, Ordering::Relaxed);
+    CAPTURE_MONO_PASSTHROUGH_PACKETS.store(0, Ordering::Relaxed);
     CLIENT_INIT_CALLS.store(0, Ordering::Relaxed);
     CLIENT_INITIALIZE_DETOUR_CALLS.store(0, Ordering::Relaxed);
     CLIENT3_SHARED_INIT_DETOUR_CALLS.store(0, Ordering::Relaxed);
@@ -480,7 +482,7 @@ pub(crate) fn status_json() -> String {
     let activation_iid = json_escape(&snapshot.last_activation_iid);
     let rewrite_reason = json_escape(&snapshot.stereo_rewrite_reason);
     format!(
-        "{{\"coCreateHook\":{},\"activateAudioInterfaceAsyncHook\":{},\"enumeratorHook\":{},\"deviceActivateHook\":{},\"audioClientInitializeHook\":{},\"audioClientMixFormatHook\":{},\"audioClientIsFormatSupportedHook\":{},\"audioClientGetServiceHook\":{},\"audioClient2SetClientPropertiesHook\":{},\"audioClient3SharedInitHook\":{},\"captureGetBufferHook\":{},\"coCreateCalls\":{},\"asyncActivateCalls\":{},\"enumeratorCalls\":{},\"deviceActivations\":{},\"captureDeviceActivations\":{},\"renderDeviceActivations\":{},\"initializeCalls\":{},\"initializeDetourCalls\":{},\"initializeHookTargets\":{},\"initializeSharedDetourCalls\":{},\"initializeSharedHookTargets\":{},\"captureGetBufferDetourCalls\":{},\"captureGetBufferHookTargets\":{},\"capturePackets\":{},\"lastCaptureFrames\":{},\"lastCaptureFlags\":{},\"endpointId\":\"{}\",\"dataFlow\":\"{}\",\"shareMode\":\"{}\",\"streamFlags\":\"0x{:08x}\",\"autoConvertPcm\":{},\"formatTag\":{},\"channels\":{},\"sampleRate\":{},\"bitsPerSample\":{},\"blockAlign\":{},\"avgBytesPerSec\":{},\"channelMask\":\"0x{:08x}\",\"clientOptions\":{},\"audioCategory\":{},\"rawProcessing\":\"{}\",\"initializeHresult\":{},\"mixChannels\":{},\"mixSampleRate\":{},\"formatQueryChannels\":{},\"formatQueryShareMode\":\"{}\",\"formatQueryHresult\":{},\"activationPath\":\"{}\",\"activationIid\":\"{}\",\"forceStereoModeEnabled\":{},\"initializeStereoRewriteAttempts\":{},\"initializeStereoRewriteApplied\":{},\"initializeStereoSupportHresult\":{},\"initializeOriginalChannels\":{},\"initializeSubmittedChannels\":{},\"capturePacketChannels\":{},\"stereoCapturePackets\":{},\"captureDspActive\":{},\"captureDspUsesCopy\":true,\"captureDspPackets\":{},\"captureDspFrames\":{},\"captureDspMonoPackets\":{},\"captureDspStereoPackets\":{},\"stereoRewriteReason\":\"{}\"}}",
+        "{{\"coCreateHook\":{},\"activateAudioInterfaceAsyncHook\":{},\"enumeratorHook\":{},\"deviceActivateHook\":{},\"audioClientInitializeHook\":{},\"audioClientMixFormatHook\":{},\"audioClientIsFormatSupportedHook\":{},\"audioClientGetServiceHook\":{},\"audioClient2SetClientPropertiesHook\":{},\"audioClient3SharedInitHook\":{},\"captureGetBufferHook\":{},\"coCreateCalls\":{},\"asyncActivateCalls\":{},\"enumeratorCalls\":{},\"deviceActivations\":{},\"captureDeviceActivations\":{},\"renderDeviceActivations\":{},\"initializeCalls\":{},\"initializeDetourCalls\":{},\"initializeHookTargets\":{},\"initializeSharedDetourCalls\":{},\"initializeSharedHookTargets\":{},\"captureGetBufferDetourCalls\":{},\"captureGetBufferHookTargets\":{},\"capturePackets\":{},\"lastCaptureFrames\":{},\"lastCaptureFlags\":{},\"endpointId\":\"{}\",\"dataFlow\":\"{}\",\"shareMode\":\"{}\",\"streamFlags\":\"0x{:08x}\",\"autoConvertPcm\":{},\"formatTag\":{},\"channels\":{},\"sampleRate\":{},\"bitsPerSample\":{},\"blockAlign\":{},\"avgBytesPerSec\":{},\"channelMask\":\"0x{:08x}\",\"clientOptions\":{},\"audioCategory\":{},\"rawProcessing\":\"{}\",\"initializeHresult\":{},\"mixChannels\":{},\"mixSampleRate\":{},\"formatQueryChannels\":{},\"formatQueryShareMode\":\"{}\",\"formatQueryHresult\":{},\"activationPath\":\"{}\",\"activationIid\":\"{}\",\"forceStereoModeEnabled\":{},\"initializeStereoRewriteAttempts\":{},\"initializeStereoRewriteApplied\":{},\"initializeStereoSupportHresult\":{},\"initializeOriginalChannels\":{},\"initializeSubmittedChannels\":{},\"capturePacketChannels\":{},\"stereoCapturePackets\":{},\"captureDspActive\":{},\"captureDspUsesCopy\":true,\"captureDspPackets\":{},\"captureDspFrames\":{},\"captureDspMonoPackets\":{},\"captureDspStereoPackets\":{},\"captureMonoPassthroughPackets\":{},\"stereoRewriteReason\":\"{}\"}}",
         CO_CREATE_HOOKED.load(Ordering::Relaxed),
         ACTIVATE_ASYNC_HOOKED.load(Ordering::Relaxed),
         ENUM_HOOKED.load(Ordering::Relaxed),
@@ -542,6 +544,7 @@ pub(crate) fn status_json() -> String {
         CAPTURE_DSP_FRAMES.load(Ordering::Relaxed),
         CAPTURE_DSP_MONO_PACKETS.load(Ordering::Relaxed),
         CAPTURE_DSP_STEREO_PACKETS.load(Ordering::Relaxed),
+        CAPTURE_MONO_PASSTHROUGH_PACKETS.load(Ordering::Relaxed),
         rewrite_reason,
     )
 }
@@ -1134,6 +1137,7 @@ unsafe fn process_capture_pcm16_copy(
     // while the optional side signal is generated only at the Opus boundary.
     // Do not average, quantize, copy, limit, or otherwise rewrite these samples.
     if mono_source {
+        CAPTURE_MONO_PASSTHROUGH_PACKETS.fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let sample_count = (frames as usize).saturating_mul(2);
