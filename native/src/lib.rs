@@ -51,6 +51,7 @@ const DIFFUSER_STAGE_GAINS: [f32; 4] = [0.65, -0.65, 0.65, -0.65];
 const DIFFUSER_MAX_DELAY: usize = 293;
 const TRANSIENT_DIFFUSER_STAGE_LENGTHS: [usize; 4] = [11, 17, 23, 31];
 const TRANSIENT_BLOCK_SAMPLES: usize = 40; // 0.833 ms at 48 kHz
+const TRANSIENT_FRAME_BLOCKS: usize = MAX_FRAME_SAMPLES / TRANSIENT_BLOCK_SAMPLES;
 const TRANSIENT_HOLD_BLOCKS: usize = 10; // 8.33 ms
 const TRANSIENT_INHIBIT_BLOCKS: usize = 16; // 13.33 ms
 const TRANSIENT_MIN_RMS: f32 = 0.003;
@@ -249,6 +250,43 @@ impl OpusFloatDspState {
     fn diffuse_side_sample(&mut self, mid: f32, alpha: f32) -> f32 {
         let highpass = self.diffuse_highpass_sample(mid, alpha);
         self.diffuser.process(highpass)
+    }
+
+    /// Convert one Opus frame into high-passed side-path input and decide which
+    /// short blocks should keep the synthetic side centered. Opus frame sizes
+    /// at 48 kHz are multiples of 40 samples; the final partial block is also
+    /// handled defensively.
+    unsafe fn prepare_transient_blocks(
+        &mut self,
+        pcm: *const f32,
+        frames: usize,
+        alpha: f32,
+    ) -> [bool; MAX_FRAME_SAMPLES / TRANSIENT_BLOCK_SAMPLES] {
+        let mut muted_blocks = [false; MAX_FRAME_SAMPLES / TRANSIENT_BLOCK_SAMPLES];
+        self.transient_side_input.resize(frames, 0.0);
+
+        for (block_index, start) in (0..frames).step_by(TRANSIENT_BLOCK_SAMPLES).enumerate() {
+            let end = (start + TRANSIENT_BLOCK_SAMPLES).min(frames);
+            let mut energy = 0.0f64;
+            for frame in start..end {
+                let left = unsafe { *pcm.add(frame * 2) };
+                let right = unsafe { *pcm.add(frame * 2 + 1) };
+                let mid = (left + right) * 0.5;
+                let highpass = self.diffuse_highpass_sample(mid, alpha);
+                self.transient_side_input[frame] = highpass;
+                energy += (highpass as f64) * (highpass as f64);
+            }
+            let sample_count = end.saturating_sub(start).max(1) as f64;
+            let mean_square = (energy / sample_count) as f32;
+            let (muted, detected) = self.transient_gate.process_block_energy(mean_square);
+            TRANSIENT_GUARD_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            if detected { TRANSIENT_GUARD_DETECTIONS.fetch_add(1, Ordering::Relaxed); }
+            if muted { TRANSIENT_GUARD_MUTED_BLOCKS.fetch_add(1, Ordering::Relaxed); }
+            if block_index < muted_blocks.len() {
+                muted_blocks[block_index] = muted;
+            }
+        }
+        muted_blocks
     }
 }
 
@@ -1187,16 +1225,17 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
                 if state.scratch.len() < sample_count { state.scratch.resize(sample_count, 0.0); }
                 let alpha = (-2.0 * std::f32::consts::PI * 300.0 / 48_000.0).exp();
                 let width = cfg.width.clamp(0.0, 2.0);
+                let transient_muted_blocks = if cfg.stereo_algorithm == 2 {
+                    Some(unsafe { state.prepare_transient_blocks(pcm, frames, alpha) })
+                } else { None };
                 for frame in 0..frames {
                     let left = unsafe { *pcm.add(frame * 2) };
                     let right = unsafe { *pcm.add(frame * 2 + 1) };
                     let mid = (left + right) * 0.5;
 
                     let side_source = if cfg.stereo_algorithm == 1 {
-                        // Diffuse mode filters the current mid signal through
-                        // a 300 Hz one-pole high-pass then four serial all-pass
-                        // diffusers. Bass remains centered; no single fixed
-                        // Haas-delay echo is introduced.
+                        // Original Diffuse mode: 300 Hz high-pass plus the
+                        // longer four-stage all-pass chain.
                         let diffuse = state.diffuse_side_sample(mid, alpha);
                         let fade = if state.diffuse_fade_remaining > 0 {
                             let remaining = state.diffuse_fade_remaining;
@@ -1204,6 +1243,28 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
                             1.0 - remaining as f32 / DIFFUSE_MODE_FADE_SAMPLES as f32
                         } else { 1.0 };
                         diffuse * fade
+                    } else if cfg.stereo_algorithm == 2 {
+                        // Transient-guarded Diffuse uses a shorter all-pass
+                        // cascade. Sharp energy rises temporarily center the
+                        // side channel; the all-pass state continues running.
+                        let highpass = state.transient_side_input[frame];
+                        let diffuse = state.diffuser.process_with_lengths(
+                            highpass,
+                            &TRANSIENT_DIFFUSER_STAGE_LENGTHS,
+                        );
+                        let block = (frame / TRANSIENT_BLOCK_SAMPLES)
+                            .min(TRANSIENT_FRAME_BLOCKS - 1);
+                        let muted = transient_muted_blocks
+                            .as_ref()
+                            .map(|blocks| blocks[block])
+                            .unwrap_or(false);
+                        let gate_gain = state.transient_gate.next_side_gain(muted);
+                        let fade = if state.diffuse_fade_remaining > 0 {
+                            let remaining = state.diffuse_fade_remaining;
+                            state.diffuse_fade_remaining -= 1;
+                            1.0 - remaining as f32 / DIFFUSE_MODE_FADE_SAMPLES as f32
+                        } else { 1.0 };
+                        diffuse * gate_gain * fade
                     } else {
                         // Compatibility mode: existing 7 ms delayed/high-passed side.
                         let cursor = state.cursor;
@@ -1241,14 +1302,30 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
                 // so bad samples cannot poison recursive all-pass state.
                 if all_samples_finite {
                     let alpha = (-2.0 * std::f32::consts::PI * 300.0 / 48_000.0).exp();
-                    for frame in 0..frames {
-                        let left = unsafe { *pcm.add(frame * 2) };
-                        let right = unsafe { *pcm.add(frame * 2 + 1) };
-                        let mid = (left + right) * 0.5;
-                        if cfg.stereo_algorithm == 1 {
+                    if cfg.stereo_algorithm == 1 {
+                        for frame in 0..frames {
+                            let left = unsafe { *pcm.add(frame * 2) };
+                            let right = unsafe { *pcm.add(frame * 2 + 1) };
+                            let mid = (left + right) * 0.5;
                             let _ = state.diffuse_side_sample(mid, alpha);
-                        } else {
-                            // Keep the Classic delay/high-pass history aligned too.
+                        }
+                    } else if cfg.stereo_algorithm == 2 {
+                        let muted_blocks = unsafe { state.prepare_transient_blocks(pcm, frames, alpha) };
+                        for frame in 0..frames {
+                            let _ = state.diffuser.process_with_lengths(
+                                state.transient_side_input[frame],
+                                &TRANSIENT_DIFFUSER_STAGE_LENGTHS,
+                            );
+                            let block = (frame / TRANSIENT_BLOCK_SAMPLES)
+                                .min(TRANSIENT_FRAME_BLOCKS - 1);
+                            let _ = state.transient_gate.next_side_gain(muted_blocks[block]);
+                        }
+                    } else {
+                        // Keep the Classic delay/high-pass history aligned too.
+                        for frame in 0..frames {
+                            let left = unsafe { *pcm.add(frame * 2) };
+                            let right = unsafe { *pcm.add(frame * 2 + 1) };
+                            let mid = (left + right) * 0.5;
                             let cursor = state.cursor;
                             let delayed = state.delay[cursor];
                             state.delay[cursor] = mid;
