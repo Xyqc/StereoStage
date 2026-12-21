@@ -19,20 +19,24 @@ Phoenix/Opus hooks were ready with the original mono WASAPI capture format.
   default was selected because it provides measurable separation without the
   stronger side level of 200%; the 25% result remains unexplained.
 
-First 0.7.6 receiver-side recording at 100% (separate capture):
-- L/R correlation ~0.965733; side-to-mid ~-17.23 dB; exact 336-sample reference
-  correlation ~0.57631; best fit at 332 samples (6.92 ms), correlation ~0.59229
-  and fitted gain ~0.139 (expected 0.16).
-- Peak ~-4.12 dBFS; no clipped or non-finite samples.
-- This confirms useful received channel separation, but the side waveform is
-  less closely correlated with the ideal reference than in the 0.7.5 captures.
-  The reason is not established; this one separate recording is not sufficient
-  evidence to change the DSP algorithm.
+0.7.6 receiver-side recordings at 100% (separate captures):
+- Recording 1: L/R correlation ~0.965733; side-to-mid ~-17.23 dB; exact
+  336-sample reference correlation ~0.57631; best fit at 332 samples (6.92 ms),
+  correlation ~0.59229 and fitted gain ~0.139 (expected 0.16). Peak ~-4.12 dBFS.
+- Recording 2: L/R correlation ~0.959586; side-to-mid ~-16.65 dB; exact
+  336-sample reference correlation ~0.39153; best fit at 326 samples (6.79 ms),
+  correlation ~0.44309 and fitted gain ~0.102. Peak ~-3.05 dBFS.
+- Neither capture contains clipped or non-finite samples. Both confirm useful,
+  consistent received channel separation. The exact side waveform correlates
+  less strongly with the ideal reference than in the 0.7.5 captures; the cause
+  is not established. Keep the DSP unchanged pending controlled source/receive
+  comparisons; do not infer a code regression from these different recordings.
 
-The 0.7.6 source sets the width default to 100% and keeps the diagnostic WASAPI
-format-preservation path. Its first receiver-side recording confirms useful
-separation without clipping; one further controlled capture is recommended to
-investigate the weaker reference-waveform correlation before release.
+The 0.7.6 source sets the width default to 100% and preserves the original WASAPI
+capture format. Its receiver-side captures show repeatable channel separation
+without clipping. The tested Opus path is working; further work should focus on
+better signal-path telemetry and input-layout safety, not changing the current
+DSP coefficients without additional evidence.
 
 Architecture
 ------------
