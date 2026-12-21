@@ -26,6 +26,10 @@ if ($Target -notmatch '^x86_64-pc-windows-') {
     throw "Rust host target '$Target' is not a Windows x64 target. Install the x86_64-pc-windows-msvc toolchain with rustup." 
 }
 
+Write-Host '== Running StereoStage native tests ==' -ForegroundColor Cyan
+& cargo test --manifest-path $NativeManifest --target $Target
+if ($LASTEXITCODE -ne 0) { throw "Cargo tests failed with exit code $LASTEXITCODE. The release DLL was not rebuilt." }
+
 Write-Host '== Building your original StereoStage native module ==' -ForegroundColor Cyan
 Write-Host "Rust target: $Target"
 Write-Host "Sunbird home override: $(if ($SunbirdHome) { $SunbirdHome } else { '<auto-detect Phoenix runtime home>' })"
