@@ -42,9 +42,7 @@ const AUDCLNT_STREAMOPTIONS_RAW: u32 = 0x0000_0001;
 const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
 const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
 const AUDCLNT_SHAREMODE_EXCLUSIVE: u32 = 1;
-const AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY: u32 = 0x0000_0001;
 const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x0000_0002;
-const AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR: u32 = 0x0000_0004;
 const TARGET_CAPTURE_ENDPOINT: &str = "{91c8cf5c-0c32-4bed-9ffc-10c595e09d01}";
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
@@ -333,6 +331,27 @@ pub(crate) fn set_processing_enabled(enabled: bool) {
 
 pub(crate) fn status_capture_hook_installed() -> bool {
     CAPTURE_GET_BUFFER_HOOKED.load(Ordering::Relaxed)
+}
+
+/// Reset capture/Initialize activity counters for a controlled measurement.
+/// Installed-hook flags and the last negotiated-format snapshot are retained.
+pub(crate) fn reset_session_stats() {
+    INIT_STEREO_REWRITE_ATTEMPTS.store(0, Ordering::Relaxed);
+    INIT_STEREO_REWRITE_APPLIED.store(0, Ordering::Relaxed);
+    INIT_STEREO_SUPPORT_HR.store(u32::MAX, Ordering::Relaxed);
+    INIT_STEREO_ORIGINAL_CHANNELS.store(0, Ordering::Relaxed);
+    INIT_STEREO_SUBMITTED_CHANNELS.store(0, Ordering::Relaxed);
+    CAPTURE_PACKET_CHANNELS.store(0, Ordering::Relaxed);
+    STEREO_CAPTURE_PACKETS.store(0, Ordering::Relaxed);
+    CAPTURE_DSP_ACTIVE.store(false, Ordering::Release);
+    CAPTURE_DSP_PACKETS.store(0, Ordering::Relaxed);
+    CAPTURE_DSP_FRAMES.store(0, Ordering::Relaxed);
+    CAPTURE_DSP_MONO_PACKETS.store(0, Ordering::Relaxed);
+    CAPTURE_DSP_STEREO_PACKETS.store(0, Ordering::Relaxed);
+    CLIENT_INIT_CALLS.store(0, Ordering::Relaxed);
+    CAPTURE_PACKETS.store(0, Ordering::Relaxed);
+    LAST_CAPTURE_FRAMES.store(0, Ordering::Relaxed);
+    LAST_CAPTURE_FLAGS.store(0, Ordering::Relaxed);
 }
 
 fn json_escape(value: &str) -> String {
@@ -739,44 +758,53 @@ unsafe extern "system" fn audio_client_initialize_detour(this: *mut c_void, shar
     let original: AudioClientInitializeFn = unsafe { transmute(original_ptr) };
     let original_fmt = unsafe { read_format(format) };
     let context = client_context(this);
-    let mut selected_format = format;
-    let mut candidate_storage: Option<[u8; 40]> = None;
     let mut rewrite_reason = "preserve mode; original Initialize format retained".to_owned();
 
     let target = is_target_capture(&context);
     let shared = share_mode == AUDCLNT_SHAREMODE_SHARED;
     let autoconvert = (stream_flags & AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM) != 0;
     let non_raw = context.client_options.map(|options| (options & AUDCLNT_STREAMOPTIONS_RAW) == 0).unwrap_or(false);
-    if FORCE_STEREO_MODE.load(Ordering::Acquire) && target {
+
+    // Keep candidate storage in this scope until Initialize returns because
+    // selected_format points into this owned array.
+    let candidate_storage = if FORCE_STEREO_MODE.load(Ordering::Acquire) && target {
         INIT_STEREO_REWRITE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         INIT_STEREO_ORIGINAL_CHANNELS.store(original_fmt.channels, Ordering::Relaxed);
         if !shared {
             rewrite_reason = "target capture was not shared-mode; original Initialize format retained".to_owned();
+            None
         } else if !autoconvert {
             rewrite_reason = "target capture did not request AUTOCONVERTPCM; original Initialize format retained".to_owned();
+            None
         } else if !non_raw {
             rewrite_reason = "client properties were unavailable or RAW; original Initialize format retained".to_owned();
+            None
         } else if let Some(candidate) = unsafe { make_stereo_pcm16_variant(format) } {
             let support_hr = unsafe { query_stereo_format_support(this, candidate.as_ptr().cast()) };
             INIT_STEREO_SUPPORT_HR.store(support_hr as u32, Ordering::Relaxed);
             if support_hr == 0 {
-                candidate_storage = Some(candidate);
-                selected_format = candidate_storage.as_ref().unwrap().as_ptr().cast();
                 rewrite_reason = "same IAudioClient accepted exact stereo PCM16 candidate with IsFormatSupported=S_OK; passing two-channel format to Initialize".to_owned();
                 super::log(2, "StereoStage: exact stereo PCM16 capture format accepted by the target IAudioClient; passing a two-channel format to Initialize. Shared mode, AutoConvertPCM, non-RAW client properties, endpoint format, and Equalizer APO registration are preserved.");
+                Some(candidate)
             } else {
                 rewrite_reason = format!("same IAudioClient rejected exact stereo PCM16 candidate (HRESULT 0x{:08x}); original mono Initialize format retained", support_hr as u32);
                 super::log(1, &format!("StereoStage: stereo PCM16 capture candidate rejected (HRESULT 0x{:08x}); retaining Phoenix's original mono format.", support_hr as u32));
+                None
             }
         } else {
             rewrite_reason = "Initialize format did not match guarded mono 48 kHz 16-bit PCM WAVEFORMATEXTENSIBLE layout; original format retained".to_owned();
+            None
         }
-    }
+    } else {
+        None
+    };
+    let selected_format = candidate_storage
+        .as_ref()
+        .map(|candidate| candidate.as_ptr().cast::<c_void>())
+        .unwrap_or(format);
 
     let submitted_fmt = if selected_format == format { original_fmt } else { unsafe { read_format(selected_format) } };
     let hr = unsafe { original(this, share_mode, stream_flags, buffer_duration, periodicity, selected_format, session_guid) };
-    // Keep candidate alive until after the original Initialize call returns.
-    // drop(candidate_storage);
 
     if context.flow == 1 {
         CLIENT_INIT_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -941,12 +969,6 @@ unsafe extern "system" fn audio_client3_initialize_shared_detour(this: *mut c_vo
 }
 
 struct CaptureDspState {
-    client: usize,
-    delay: [f32; 512],
-    cursor: usize,
-    delay_len: usize,
-    previous_delayed: f32,
-    highpass_state: f32,
     // Phoenix reads this owned copy; the borrowed WASAPI endpoint buffer is
     // never modified. Capacity covers the largest packet this detour accepts.
     scratch: Vec<i16>,
@@ -954,30 +976,19 @@ struct CaptureDspState {
 
 impl CaptureDspState {
     fn new() -> Self {
-        Self { client: 0, delay: [0.0; 512], cursor: 0, delay_len: 336, previous_delayed: 0.0, highpass_state: 0.0, scratch: Vec::with_capacity(8192 * 2) }
-    }
-
-    fn reset_for(&mut self, client: usize, sample_rate: u32) {
-        self.client = client;
-        self.delay.fill(0.0);
-        self.delay_len = ((sample_rate as usize * 7) / 1000).clamp(1, self.delay.len());
-        self.cursor = 0;
-        self.previous_delayed = 0.0;
-        self.highpass_state = 0.0;
+        Self { scratch: Vec::with_capacity(8192 * 2) }
     }
 }
 
 #[cfg(windows)]
 thread_local! {
-    // GetBuffer is consumed synchronously by the capture thread. Keeping the
-    // 7 ms decorrelator state thread-local avoids locks and allocations in the
-    // real-time PCM path while remaining isolated between capture threads.
+    // GetBuffer is consumed synchronously by the capture thread. Keep the
+    // writable copy buffer thread-local to avoid locks and per-packet allocation.
     static CAPTURE_DSP_STATE: std::cell::RefCell<CaptureDspState> = std::cell::RefCell::new(CaptureDspState::new());
 }
 
 #[cfg(windows)]
 unsafe fn process_capture_pcm16_copy(
-    client: usize,
     source_data: *mut u8,
     frames: u32,
     flags: u32,
@@ -991,9 +1002,6 @@ unsafe fn process_capture_pcm16_copy(
     }
     // Do not inspect the packet's data pointer when WASAPI marks it silent.
     if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 {
-        CAPTURE_DSP_STATE.with(|cell| {
-            if let Ok(mut state) = cell.try_borrow_mut() { state.reset_for(client, context.sample_rate); }
-        });
         return None;
     }
     if source_data.is_null() { return None; }
@@ -1007,14 +1015,10 @@ unsafe fn process_capture_pcm16_copy(
     let right_gain = if cfg.balance < 0.0 { 1.0 + cfg.balance } else { 1.0 };
     let width = cfg.width.clamp(0.0, 2.0);
     let mono_source = context.source_channels == 1;
-    let alpha = (-2.0 * std::f32::consts::PI * 300.0 / context.sample_rate as f32).exp();
     let sample_count = (frames as usize).saturating_mul(2);
 
     CAPTURE_DSP_STATE.with(|cell| {
         let Ok(mut state) = cell.try_borrow_mut() else { return None; };
-        if state.client != client || (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY | AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) != 0 {
-            state.reset_for(client, context.sample_rate);
-        }
         if state.scratch.len() < sample_count { state.scratch.resize(sample_count, 0); }
         // Copy the borrowed WASAPI packet to our own writable buffer. The
         // original endpoint buffer remains untouched and is released normally
@@ -1075,7 +1079,7 @@ unsafe extern "system" fn capture_get_buffer_detour(this: *mut c_void, data: *mu
             CAPTURE_PACKET_CHANNELS.store(context.channels, Ordering::Relaxed);
             if context.channels >= 2 { STEREO_CAPTURE_PACKETS.fetch_add(1, Ordering::Relaxed); }
             if !data.is_null() {
-                if let Some(processed_copy) = unsafe { process_capture_pcm16_copy(this as usize, buffer, frame_count, buffer_flags, &context) } {
+                if let Some(processed_copy) = unsafe { process_capture_pcm16_copy(buffer, frame_count, buffer_flags, &context) } {
                     // Replace only the pointer returned to Phoenix. The WASAPI
                     // endpoint buffer remains read-only and is released by the
                     // original IAudioCaptureClient::ReleaseBuffer implementation.
