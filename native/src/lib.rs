@@ -253,7 +253,7 @@ static STOP_WORKER: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static FORCE_STEREO: AtomicBool = AtomicBool::new(false);
 static LIMITER: AtomicBool = AtomicBool::new(true);
-static STEREO_ALGORITHM: AtomicI32 = AtomicI32::new(0);
+static STEREO_ALGORITHM: AtomicI32 = AtomicI32::new(1);
 static MUSIC_SIGNAL: AtomicBool = AtomicBool::new(true);
 static GAIN_DB_BITS: AtomicUsize = AtomicUsize::new(0f32.to_bits() as usize);
 static WIDTH_BITS: AtomicUsize = AtomicUsize::new(1.0f32.to_bits() as usize);
@@ -440,11 +440,11 @@ fn update_config(raw: &str) -> String {
     BITRATE.store(parse_i32(fields.get(6), 256_000).clamp(16_000, 512_000), Ordering::Relaxed);
     COMPLEXITY.store(parse_i32(fields.get(7), 10).clamp(1, 10), Ordering::Relaxed);
     MUSIC_SIGNAL.store(parse_bool(fields[8]), Ordering::Relaxed);
-    STEREO_ALGORITHM.store(parse_i32(fields.get(9), 0).clamp(0, 1), Ordering::Relaxed);
+    STEREO_ALGORITHM.store(parse_i32(fields.get(9), 1).clamp(0, 1), Ordering::Relaxed);
     #[cfg(windows)]
     wasapi::set_force_stereo_mode(ENABLED.load(Ordering::Relaxed) && FORCE_STEREO.load(Ordering::Relaxed));
     wasapi::set_processing_enabled(ENABLED.load(Ordering::Relaxed));
-    format!("Configuration stored. This diagnostic build preserves the original WASAPI microphone capture format even in Force 2-channel mode; stereo send is isolated to the Phoenix/Opus path. Mono-origin capture remains untouched. Mono-to-stereo algorithm {}: 0=Classic 7 ms delay, 1=experimental Diffuse all-pass. Reconnect voice after changing channel mode. Equalizer APO settings are not changed.", STEREO_ALGORITHM.load(Ordering::Relaxed))
+    format!("Configuration stored. This diagnostic build preserves the original WASAPI microphone capture format even in Force 2-channel mode; stereo send is isolated to the Phoenix/Opus path. Mono-origin capture remains untouched. Mono-to-stereo algorithm {}: 0=Classic 7 ms delay fallback, 1=Diffuse all-pass default. Reconnect voice after changing channel mode. Equalizer APO settings are not changed.", STEREO_ALGORITHM.load(Ordering::Relaxed))
 }
 
 fn register_encoder(encoder: *mut c_void, source_channels: i32, encoded_channels: i32) {
@@ -843,7 +843,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
     let phoenix_status = "{}".to_owned();
     let opus_ctl_status = opus_ctl_status_json();
     let status = format!(
-        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"opusDspStateCacheSlots\":{},\"opusDspStateCacheHits\":{},\"opusDspStateCacheMisses\":{},\"opusDspStateCacheEvictions\":{},\"opusDspAlgorithmResets\":{},\"opusDspNonfiniteResets\":{},\"forceStereoSetting\":{},\"pseudoStereoAlgorithm\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"Diagnostic 0.8.2 preserves the original WASAPI capture format. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
+        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"opusDspStateCacheSlots\":{},\"opusDspStateCacheHits\":{},\"opusDspStateCacheMisses\":{},\"opusDspStateCacheEvictions\":{},\"opusDspAlgorithmResets\":{},\"opusDspNonfiniteResets\":{},\"forceStereoSetting\":{},\"pseudoStereoAlgorithm\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"0.8.3 preserves the original WASAPI capture format; Diffuse all-pass is the default mono-to-stereo algorithm and Classic 7 ms delay remains available as a fallback. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
         env!("CARGO_PKG_VERSION"),
         cfg.enabled,
         CREATE_HOOKED.load(Ordering::Relaxed),
@@ -1373,16 +1373,16 @@ mod tests {
     }
 
     #[test]
-    fn stereo_algorithm_parser_defaults_to_classic_and_clamps() {
-        assert_eq!(parse_i32(None, 0).clamp(0, 1), 0);
+    fn stereo_algorithm_parser_defaults_to_diffuse_and_clamps() {
+        assert_eq!(parse_i32(None, 1).clamp(0, 1), 1);
         let classic = "0";
         let diffuse = "1";
         let invalid = "not-an-algorithm";
         let too_high = "2";
-        assert_eq!(parse_i32(Some(&classic), 0).clamp(0, 1), 0);
-        assert_eq!(parse_i32(Some(&diffuse), 0).clamp(0, 1), 1);
-        assert_eq!(parse_i32(Some(&invalid), 0).clamp(0, 1), 0);
-        assert_eq!(parse_i32(Some(&too_high), 0).clamp(0, 1), 1);
+        assert_eq!(parse_i32(Some(&classic), 1).clamp(0, 1), 0);
+        assert_eq!(parse_i32(Some(&diffuse), 1).clamp(0, 1), 1);
+        assert_eq!(parse_i32(Some(&invalid), 1).clamp(0, 1), 1);
+        assert_eq!(parse_i32(Some(&too_high), 1).clamp(0, 1), 1);
     }
 
 }
