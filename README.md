@@ -4,29 +4,29 @@ StereoStage is an experimental Windows x64 Sunbird plugin for Discord Phoenix. I
 
 StereoStage is **not** a way to recover independent left/right microphone information from a mono microphone. Pseudo-stereo creates controlled left/right differences from a mono source; it is not true stereo capture or spatial microphone recording.
 
-> **Status:** Version 0.8.1 has been built and runtime-validated by the maintainer on Windows/Phoenix 2.0.101989. The combined runtime confirmed the stereo Opus path, successful Opus control readbacks, and zero encode errors; receiver-side Classic and Diffuse WAV samples were also captured and compared. Version 0.8.2 is in development and adds per-encoder DSP state continuity and cache telemetry; it still requires Windows build and runtime validation. Classic 7 ms delay remains the default. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update. Do not treat this as a stable or officially supported Discord feature.
+> **Status:** Version 0.8.2 was built and runtime-validated by the maintainer on Windows/Phoenix 2.0.101989. The supplied runtime checks confirmed two 48 kHz stereo encoders, stereo TOC packets, active pseudo-stereo processing, successful Opus SET/GET readbacks, zero encode errors, and a four-slot per-encoder DSP cache operating without evictions or resets. The original WASAPI microphone capture remained 48 kHz mono PCM16, with format rewriting disabled. Version 0.8.3 makes the established four-stage Diffuse all-pass mode (algorithm 1) the default and retains Classic 7 ms delay (algorithm 0) as a fallback. No new DSP algorithm, WASAPI conversion, Phoenix hook, Opus channel-layout or encoder-control change is included. The 0.8.3 Windows build/test and post-install smoke check remain required. The unvalidated transient-guard prototype is not part of this release. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update; this is an unofficial integration, not a supported Discord feature.
 
 ## Current architecture
 
 The current development configuration uses the following path:
 
 1. **Sunbird plugin UI** exposes the StereoStage controls and native status.
-2. **WASAPI format observer** observes the target microphone capture client but preserves Phoenix's original mono format. Diagnostic build 0.8.1 deliberately disables the mono-to-stereo `Initialize` substitution so the Phoenix/Opus send-path experiment can be isolated from Windows capture negotiation.
+2. **WASAPI format observer** observes the target microphone capture client but preserves Phoenix's original mono format. The current source preserves Phoenix's original WASAPI capture format. The earlier mono-to-stereo `Initialize` substitution remains disabled because it caused microphone pitch and distortion problems.
 3. **WASAPI capture copy path** leaves mono-origin capture packets untouched. For genuine stereo-origin PCM16 capture, it can copy packets into an owned buffer for optional gain, balance, width and linked limiting. It does not write into the borrowed endpoint buffer.
 4. **Phoenix send-path hooks** request stereo send selection and a two-channel Opus encoder in Force 2-channel mode. The resolver targets the embedded Opus implementation in `discord_media_core.dll`; it does not depend on a separate `opus.dll` export.
-5. **Opus-boundary pseudo-stereo fallback** checks the interleaved float PCM immediately before `opus_encode_float`. It only processes encoders whose original `opus_encoder_create` request and actual encoder both specify two channels. If that verified stereo input is effectively dual-mono, it creates a side signal using the selected Classic 7 ms delayed/high-passed mode or the experimental Diffuse all-pass mode in an owned per-thread scratch buffer. A four-slot per-thread DSP cache retains separate histories for interleaved Opus encoder instances. Cache keys combine the encoder address with a generation assigned at encoder registration, so a recycled pointer does not inherit an old stream's filter history. Cache hits, misses, LRU evictions, algorithm switches and non-finite-input resets are exposed in native status. State is local to the encode thread; a thread migration can start a fresh history on the new thread. If meaningful left/right differences are already present, the input passes through unchanged.
+5. **Opus-boundary pseudo-stereo fallback** checks the interleaved float PCM immediately before `opus_encode_float`. It only processes encoders whose original `opus_encoder_create` request and actual encoder both specify two channels. If that verified stereo input is effectively dual-mono, it creates a side signal using the selected Diffuse all-pass mode (default) or Classic 7 ms delayed/high-passed fallback in an owned per-thread scratch buffer. A four-slot per-thread DSP cache retains separate histories for interleaved Opus encoder instances. Cache keys combine the encoder address with a generation assigned at encoder registration, so a recycled pointer does not inherit an old stream's filter history. Cache hits, misses, LRU evictions, algorithm switches and non-finite-input resets are exposed in native status. State is local to the encode thread; a thread migration can start a fresh history on the new thread. If meaningful left/right differences are already present, the input passes through unchanged.
 
-The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASAPI capture path does not modify mono-origin input at all. Force 2-channel requests stereo at Phoenix's higher-level encoder wrapper; the low-level Opus create hook preserves the channel count passed by that wrapper. A known native stereo PCM layout is required before the side DSP can read interleaved L/R samples. Classic 7 ms delay remains the default. Diffuse mode applies a 300 Hz one-pole high-pass followed by four serial all-pass sections (149, 211, 263 and 293 samples); a 10 ms fade is applied when this mode starts or is selected. Both modes construct L/R as mid plus/minus side, so their pre-limiter mono average reconstructs the original mid signal. Keeping mono side synthesis at one boundary avoids cascading two decorrelators.
+The pseudo-stereo fallback is the only mono-to-stereo generation stage. The WASAPI capture path does not modify mono-origin input at all. Force 2-channel requests stereo at Phoenix's higher-level encoder wrapper; the low-level Opus create hook preserves the channel count passed by that wrapper. A known native stereo PCM layout is required before the side DSP can read interleaved L/R samples. Diffuse mode is the default. It applies a 300 Hz one-pole high-pass followed by four serial all-pass sections (149, 211, 263 and 293 samples); a 10 ms fade is applied when this mode starts or is selected. Classic 7 ms delay remains available as a fallback. Both modes construct L/R as mid plus/minus side, so their pre-limiter mono average reconstructs the original mid signal. Keeping mono side synthesis at one boundary avoids cascading two decorrelators.
 
 ## Features
 
 - Sunbird JavaScript plugin and Rust native module.
 - Explicit Preserve source channels and Force 2-channel modes.
-- WASAPI capture-format observation with source-format preservation in diagnostic build 0.8.1.
+- WASAPI capture-format observation with source-format preservation; the earlier mono-to-stereo format substitution remains disabled.
 - Copy-backed PCM16 capture processing; the borrowed WASAPI endpoint buffer is not modified.
 - Gain, balance, width and linked peak limiting for supported capture processing.
 - Phoenix codec-selection and embedded Opus hooks using structural signature validation.
-- Selectable Classic 7 ms delayed-side and experimental Diffuse all-pass mono-to-stereo synthesis; Classic remains the default.
+- Selectable Diffuse all-pass mono-to-stereo synthesis (default) and Classic 7 ms delayed-side fallback.
 - Encoder telemetry for requested/created channel layouts, returned Opus packets, stereo TOC, left/right PCM difference, pseudo-stereo processing and layout-safety bypasses.
 - Checked Opus encoder SET controls with return-code failure masks and readback telemetry for application, bitrate, complexity, VBR, DTX, bandwidth, signal hint and forced channel mode.
 - WASAPI telemetry for initialization format, channel count, capture packets and copy-processing activity.
@@ -82,21 +82,21 @@ For a mono microphone, a conservative voice starting point from the current rece
 | StereoStage | On |
 | Output channel mode | Force 2-channel |
 | Stereo Width | 100% |
-| Mono-to-stereo algorithm | Classic 7 ms delay |
+| Mono-to-stereo algorithm | Diffuse all-pass |
 | Gain | 0 dB |
 | Balance | Center |
 | Limiter | On |
 | WASAPI mono side synthesis | Off in the current source design |
 | Opus-boundary pseudo-stereo | On |
 
-100% is the default because the latest receiver-side test series showed useful, repeatable side-channel recovery at 100% and 200%, while the 25% recording was effectively dual-mono. This is a signal-path starting point, not a subjective quality guarantee. More width can sound phasey, hollow or artificial; check speech intelligibility and mono fold-down with your own setup. Diffuse all-pass is experimental: it changes the texture of the side signal, not the source information. Use the Classic mode as the compatibility fallback if Diffuse sounds smeared or unnatural.
+100% is the default because the receiver-side test series showed useful side-channel recovery at 100% and 200%, while the 25% recording was effectively dual-mono. This is a signal-path starting point, not a subjective quality guarantee. More width can sound phasey, hollow or artificial; check speech intelligibility and mono fold-down. Diffuse is the selected default because its four-stage all-pass side path avoids relying on one discrete delay; this is an engineering choice, not proof that it sounds better for every voice or receiver setup. Use Classic as the simpler fallback if Diffuse sounds smeared or unnatural.
 
 ## Reading native status
 
 ### WASAPI fields
 
 - `initializeStereoRewriteAttempts`: number of guarded rewrite attempts.
-- `initializeStereoSupportHresult`: historical diagnostic field; no format-support rewrite query is made in the current 0.8.1 build.
+- `initializeStereoSupportHresult`: historical diagnostic field; no format-support rewrite query is made in the current 0.8.3 source.
 - `initializeStereoRewriteApplied`: expected to remain `0` in 0.7.9 because WASAPI format substitution is disabled.
 - `initializeOriginalChannels`: original Phoenix request; normally `1` for the mono-origin test setup.
 - `initializeSubmittedChannels`: remains the original Phoenix-requested channel count in 0.7.9.
@@ -156,8 +156,8 @@ This is a local encoder-output estimate, not the bitrate seen by a remote receiv
 - `Reset session statistics`: clears capture/Initialize and Phoenix/Opus activity counters while retaining hook readiness and the last negotiated-format snapshot. Reconnect to voice after resetting when you want a fresh codec-selection and capture-initialization window.
 - `opusPseudoStereoPackets` / `opusPseudoStereoFrames`: packets and frames modified by the encoder-boundary fallback.
 - `pseudoStereoLayoutBypassCalls`: calls bypassed because the known encoder was created with a mono PCM layout while Force 2-channel was active.
-- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in 0.8.1; the low-level Opus constructor no longer changes its caller's channel count.
-- `pseudoStereoAlgorithm`: `0` is Classic 7 ms delay; `1` is experimental Diffuse all-pass. Classic remains the default.
+- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in 0.8.3; the low-level Opus constructor no longer changes its caller's channel count.
+- `pseudoStereoAlgorithm`: `0` is Classic 7 ms delay (fallback); `1` is Diffuse all-pass (default).
 - `lastInputLrDifferenceRatio`: left/right difference ratio for the most recently observed encode call; it is not a session average and can be zero on a quiet or identical final frame.
 
 Stereo encoder creation and a stereo TOC are local encoder evidence. A receiver-side recording is needed to verify that channel differences survive the voice path and playback. A WAV file being labelled stereo does not, by itself, establish meaningful stereo separation.
@@ -219,7 +219,7 @@ Do not publish personal device identifiers, endpoint GUIDs, local usernames, pri
 
 ## Compatibility and versioning
 
-The source version is `0.8.2`. This revision carries forward the 0.7.7 encoder-layout safety guard, 0.7.8 Opus CTL verification, 0.7.9 payload-rate telemetry, 0.8.0 input/packet profiling and 0.8.1 optional Diffuse all-pass side generation. It adds a four-slot per-encoder DSP state cache per encode thread so interleaved encoders do not repeatedly reset one shared filter history. Encoder-address generation tags prevent a newly-created encoder from inheriting cached state when the allocator reuses a pointer. Native status reports cache hits, misses, LRU evictions, algorithm resets and non-finite-input resets. The cache is intentionally thread-local; histories are not transferred if Phoenix migrates an encoder between threads. Classic 7 ms delay remains the default. The 100% width default, 300 Hz side high-pass, 16% base side coefficient, limiter and encoder settings are unchanged. The Windows build script now runs the Rust test suite before the release build. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
+The source version is `0.8.3`. It carries forward the 0.7.7 encoder-layout safety guard, 0.7.8 Opus CTL verification, 0.7.9 payload-rate telemetry, 0.8.0 input/packet profiling, 0.8.1 Diffuse all-pass generation and the 0.8.2 four-slot per-encoder DSP state cache. The cache maintains separate histories for interleaved Opus encoders on each encode thread and uses encoder-generation tags so a recycled pointer does not inherit stale state. Native status exposes cache hits, misses, LRU evictions, algorithm resets and non-finite-input resets. Diffuse is the selected default; Classic is retained as a selectable fallback. The all-pass delays, 300 Hz side high-pass, 16% base side coefficient, 100% width default, limiter and Opus settings are unchanged. Version 0.8.3 changes the initial algorithm selection, native fallback/parser test, plugin labels/status and release documentation only. The Windows build script runs the Rust test suite before the release build. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
 
 ## License
 
