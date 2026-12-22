@@ -1,37 +1,61 @@
-StereoStage 0.8.2 — per-encoder Opus DSP state cache
-====================================================
+StereoStage 0.8.3 — Diffuse-default release candidate
+=====================================================
 
 Status
 ------
-Version 0.8.1 has been built and runtime-validated by the maintainer on
-Windows/Phoenix 2.0.101989. The combined runtime confirmed two native stereo
-encoders, stereo TOC on every observed packet, active pseudo-stereo processing,
-successful Opus SET/GET readbacks, and zero encode errors. Receiver-side Classic
-and Diffuse WAV recordings were also captured and measured. Classic remains the
-default; Diffuse remains optional because the measured width difference was small.
 
-Version 0.8.2 is a development update and has not yet been built or runtime-tested.
-It changes only the Opus-boundary DSP state management, its telemetry, plugin status
-copy, documentation and the local build script. The original mono WASAPI capture
-format and high-level Phoenix stereo request path remain unchanged.
+Version 0.8.2 was built and runtime-validated by the maintainer on Windows /
+Discord Phoenix 2.0.101989. The supplied runtime telemetry confirmed two
+48 kHz stereo Opus encoders, stereo TOC on observed packets, active pseudo-
+stereo processing, successful Opus SET/GET readbacks, and zero encode errors.
+The four-slot per-thread DSP cache retained encoder state without evictions or
+filter resets during the reported Classic and Diffuse sessions. The original
+WASAPI microphone capture remained 48 kHz mono PCM16, and format rewriting
+remained disabled.
 
-0.8.2 changes:
-- Replace the single per-thread Opus DSP state with a bounded four-slot LRU cache
-  per encode thread. Each cached encoder retains its own Classic delay or Diffuse
-  all-pass history and scratch buffer when encoder calls are interleaved.
-- Count cache hits, misses, LRU evictions, algorithm switches and non-finite
-  input resets in root native status. Evictions should remain zero in the normal
-  two-encoder Phoenix path.
-- Key cached state by encoder address plus a registration generation, so a newly
-  created encoder does not inherit filter history when its allocator reuses a
-  pointer from a destroyed encoder.
-- The four-slot cache is per encode thread; it does not transfer filter history
-  if Phoenix migrates an encoder between threads.
-- Add a Windows unit test for interleaved encoder history retention, pointer reuse,
-  and LRU reuse.
-- Make the Windows build script run Cargo tests before building the release DLL.
-- Expected Rust suite total: sixteen tests. Cargo output and 0.8.2 runtime telemetry
-  still need maintainer verification.
+Version 0.8.3 selects the existing four-stage Diffuse all-pass algorithm
+(algorithm 1) by default and keeps Classic 7 ms delay (algorithm 0) as a
+user-selectable fallback. The DSP algorithms, coefficients, Opus/WASAPI hook
+paths, per-encoder cache, Opus controls and mono capture handling are unchanged.
+
+0.8.3 changes:
+- Make Diffuse the default in the plugin setting, outgoing config-payload
+  fallback and native initial/config-parser fallback.
+- Relabel Classic as the fallback and Diffuse as the recommended default.
+- Update native, plugin and documentation version strings to 0.8.3.
+- Retain the build script's Cargo test-before-release-build gate.
+- Do not include the transient-guarded Diffuse prototype from PR #10. That
+  experiment had static and simulated impulse checks only, with no Windows
+  build, live runtime validation or controlled listening comparison.
+- Expected Rust suite: sixteen tests. The 0.8.3 Windows build and Cargo output
+  have not been supplied; run the build before installing this release.
+
+Algorithm selection
+-------------------
+
+Diffuse is selected as the project default because its four-stage all-pass
+side path avoids relying on a single discrete 7 ms delay. This is a design
+choice based on the established implementation and runtime evidence, not a
+claim of subjective superiority for every voice or receiver setup. Classic
+remains available as a simpler fallback if Diffuse sounds smeared, phasey or
+unnatural.
+
+Saved plugin preferences may keep the user's previous Classic selection.
+After installing 0.8.3, open the Mono-to-stereo algorithm setting and choose
+Diffuse once if the old saved value is still selected.
+
+0.8.2 changes retained:
+- A bounded four-slot LRU cache per encode thread stores independent Classic
+  delay or Diffuse all-pass histories and scratch buffers for interleaved
+  Opus encoders.
+- Cache entries are keyed by encoder address plus a registration generation,
+  preventing pointer reuse from inheriting an old stream's filter history.
+- Cache telemetry reports hits, misses, LRU evictions, algorithm switches and
+  non-finite-input resets. The normal two-encoder path should have no evictions.
+- The cache is thread-local; histories are not transferred if Phoenix migrates
+  an encoder between threads.
+- The build script runs Cargo tests before the optimized release build.
+
 
 0.7.9 runtime smoke check (Windows)
 ------------------------------------
