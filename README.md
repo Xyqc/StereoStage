@@ -4,7 +4,7 @@ StereoStage is an experimental Windows x64 Sunbird plugin for Discord Phoenix. I
 
 StereoStage is **not** a way to recover independent left/right microphone information from a mono microphone. Pseudo-stereo creates controlled left/right differences from a mono source; it is not true stereo capture or spatial microphone recording.
 
-> **Status:** Version 0.8.3 is the current main-branch baseline: the established four-stage Diffuse algorithm is the default, with Classic 7 ms delay as fallback. Version 0.8.4 is a draft proposal adding automatic maximum-bandwidth selection, optional in-band FEC and expected packet-loss tuning, plus per-encoder live Opus control updates before the next encoded frame. FEC remains disabled by default. The proposal deliberately does not add RAW/system-processing bypasses or modify IAudioClient2 properties; the original WASAPI capture format and mono packet passthrough remain unchanged. Windows MSVC build, Rust test output and Phoenix runtime checks are pending. No changes from this draft have been merged. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update; this is an unofficial integration, not a supported Discord feature.
+> **Status:** Version 0.8.4 is the current main-branch release. It adds automatic maximum-bandwidth selection, optional in-band FEC and expected packet-loss tuning, plus per-encoder live Opus control updates before the next encoded frame. The maintainer has reported a successful Windows x64 build, passing Cargo tests, successful Phoenix runtime hooks and Opus SET/GET readbacks, and a live bitrate change from 512,000 to 256,000 bit/s on the active encoder. Runtime checks confirmed zero Opus control failures, all observed packets carrying stereo TOC bits, and the original mono 48 kHz WASAPI capture format with mono packet passthrough unchanged. No RAW/system-processing bypass or IAudioClient2 property modification is included. FEC is optional and remains off by default; its benefit depends on the active Opus coding layer and receiver decoder. Phoenix's internal media hooks are version-sensitive and can stop working after a Phoenix update; this is an unofficial integration, not a supported Discord feature.
 
 ## Current architecture
 
@@ -94,9 +94,9 @@ For a mono microphone, a conservative voice starting point from the current rece
 
 100% is the default because the receiver-side test series showed useful side-channel recovery at 100% and 200%, while the 25% recording was effectively dual-mono. This is a signal-path starting point, not a subjective quality guarantee. More width can sound phasey, hollow or artificial; check speech intelligibility and mono fold-down. Diffuse is the selected default because its four-stage all-pass side path avoids relying on one discrete delay; this is an engineering choice, not proof that it sounds better for every voice or receiver setup. Use Classic as the simpler fallback if Diffuse sounds smeared or unnatural.
 
-## Opus encoder controls (0.8.4 proposal)
+## Opus encoder controls (0.8.4)
 
-The following settings are in the open 0.8.4 PR and are not part of the merged 0.8.3 release.
+These controls are included in the 0.8.4 release.
 
 - **Automatic bandwidth (default):** sets the maximum permitted bandpass to fullband while leaving the actual encoder bandwidth on automatic. Opus can select a narrower band when the requested bitrate cannot sustain fullband. Fixed fullband remains available as a compatibility option.
 - **In-band FEC (off by default):** adds redundancy when the active Opus layer supports it. FEC is an LPC/SILK feature, not a guarantee for CELT-coded stereo/music. With Music signal mode enabled the implementation requests FEC mode 2, which does not necessarily force a switch to SILK; with Voice signal mode it requests mode 1, which may permit SILK switching. The receiver must also request FEC decoding.
@@ -104,12 +104,14 @@ The following settings are in the open 0.8.4 PR and are not part of the merged 0
 - **Live codec controls:** bitrate, complexity, bandwidth policy, FEC and packet-loss settings are applied to each existing encoder on its owning encode thread immediately before its next frame. This avoids concurrent control/encode calls and does not require rejoining voice. `opusCtl.liveApplyCalls` counts these updates.
 - **No RAW/system-processing bypass:** the plugin continues to observe IAudioClient2 properties without modifying them. It does not set `AUDCLNT_STREAMOPTIONS_RAW`, disable Windows system processing, or bypass Equalizer APO/RNNoise. The WASAPI Initialize format rewrite remains compile-time disabled.
 
+The maintainer's 0.8.4 runtime report recorded `opusCtl.liveApplyCalls=9`, `lastReadback.bitrate=256000`, zero Opus SET/GET failures, `lastGetSuccessMask=2047` and `lastReadbackMatchMask=511`. During the reported session, all 6,291 returned packets had stereo TOC bits, 2,145 packets contained distinct L/R input, and there were no Opus encode errors. WASAPI remained mono PCM16 at 48 kHz; all 15,613 observed capture packets passed through mono passthrough with stereo format rewriting disabled. These are local capture/encoder observations, not proof of remote receiver delivery.
+
 ## Reading native status
 
 ### WASAPI fields
 
 - `initializeStereoRewriteAttempts`: number of guarded rewrite attempts.
-- `initializeStereoSupportHresult`: historical diagnostic field; no format-support rewrite query is made in the current 0.8.4 proposal.
+- `initializeStereoSupportHresult`: historical diagnostic field; no format-support rewrite query is made in the current 0.8.4 release.
 - `initializeStereoRewriteApplied`: expected to remain `0` in 0.8.4 because WASAPI format substitution is disabled.
 - `initializeOriginalChannels`: original Phoenix request; normally `1` for the mono-origin test setup.
 - `initializeSubmittedChannels`: remains the original Phoenix-requested channel count in 0.8.4.
@@ -170,7 +172,7 @@ This is a local encoder-output estimate, not the bitrate seen by a remote receiv
 - `Reset session statistics`: clears capture/Initialize and Phoenix/Opus activity counters while retaining hook readiness and the last negotiated-format snapshot. Reconnect to voice after resetting when you want a fresh codec-selection and capture-initialization window.
 - `opusPseudoStereoPackets` / `opusPseudoStereoFrames`: packets and frames modified by the encoder-boundary fallback.
 - `pseudoStereoLayoutBypassCalls`: calls bypassed because the known encoder was created with a mono PCM layout while Force 2-channel was active.
-- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in the 0.8.4 proposal; the low-level Opus constructor no longer changes its caller's channel count.
+- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in the 0.8.4 release; the low-level Opus constructor no longer changes its caller's channel count.
 - `pseudoStereoAlgorithm`: `0` is Classic 7 ms delay (fallback); `1` is Diffuse all-pass (default).
 - `lastInputLrDifferenceRatio`: left/right difference ratio for the most recently observed encode call; it is not a session average and can be zero on a quiet or identical final frame.
 
@@ -234,7 +236,7 @@ Do not publish personal device identifiers, endpoint GUIDs, local usernames, pri
 
 ## Compatibility and versioning
 
-The source version proposed by the open PR is `0.8.4`. It carries forward all merged 0.8.3 features and adds adaptive bandwidth selection, optional FEC and packet-loss hints, and live Opus control changes on the next encoder frame. It expands Opus SET/GET masks to cover the new controls. The four-slot per-encoder DSP cache, Diffuse default, 100% width, 300 Hz side high-pass and 16% base side coefficient are unchanged. No WASAPI file or capture-format behavior is modified; IAudioClient2 properties are observed-only and the RAW/system-processing bypass remains unimplemented. Version 0.8.4 is a proposal until the Windows build, 19 expected Rust tests and Phoenix runtime checks pass. The Windows build script runs the Rust test suite before the release build. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
+Version `0.8.4` carries forward the 0.8.3 features and adds adaptive bandwidth selection, optional FEC and packet-loss hints, and live Opus control changes on the next encoder frame. It expands Opus SET/GET masks to cover the new controls. The four-slot per-encoder DSP cache, Diffuse default, 100% width, 300 Hz side high-pass and 16% base side coefficient are unchanged. No WASAPI file or capture-format behavior is modified; IAudioClient2 properties are observed-only and the RAW/system-processing bypass remains unimplemented. The maintainer's validation report confirms that the Windows x64 build completed, Cargo tests passed, Phoenix hooks loaded, Opus SET/GET readbacks succeeded, and an active encoder accepted a 512,000-to-256,000 bit/s live bitrate change without a voice reconnect. The build script runs the Rust test suite before the release build. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
 
 ## License
 
