@@ -1,6 +1,6 @@
-// @description StereoStage Windows x64 WASAPI capture, Phoenix Opus send-path and pseudo-stereo adapter for Discord Phoenix through Sunbird.
+// @description Captures stereo audio on Windows and sends it to Discord through Sunbird.
 // @version 0.8.4
-// @author Custom project build
+// @author Xyqc
 // @warning Unofficial Phoenix integration with version-sensitive native hooks. Force-stereo remains opt-in and preserves the original WASAPI capture format. Native-code approval is required.
 // @platform windows-x86_64
 // @permissions native
@@ -28,14 +28,14 @@ const settings = phoenix.settings.define({
   enabled: {
     type: "switch",
     title: "Enable StereoStage",
-    description: "Enables the native Phoenix/WASAPI and Opus encoder adapter. Mono-origin WASAPI capture packets pass through untouched. Only genuine stereo capture can receive optional gain, balance and linked limiting on an owned copy; if Phoenix later presents dual-mono PCM to a stereo Opus encoder, a restrained final-stage pseudo-stereo side signal is added there. No endpoint or Equalizer APO settings are changed.",
+    description: "Enables Phoenix/WASAPI capture and Opus encoding. Mono audio stays unchanged. Stereo audio can use gain, balance, limiting, and subtle pseudo-stereo processing. Does not change Windows audio or Equalizer APO settings.",
     default: false,
     onChange: () => requestApply(),
   },
   outputMode: {
     type: "select",
     title: "Output channel mode",
-    description: "Build 0.8.4 preserves the original WASAPI microphone capture format. Force 2-channel mode requests stereo at Phoenix's higher-level encoder wrapper and leaves the original WASAPI capture format unchanged. The low-level Opus create hook preserves its caller's mono/stereo channel count to avoid mismatching the PCM layout. The native status then reports actual encoder channel arguments, successful Opus packet TOC stereo bits, and whether the encoded PCM has different left/right samples. This is still pseudo-stereo when the microphone endpoint mix is mono. Rejoin voice after switching.",
+    description: "StereoStage keeps the microphone’s original WASAPI format. Force 2-channel mode requests stereo from Phoenix without changing the capture format. The Opus encoder keeps the channel count matched to the audio input. Status shows the encoder’s channel count, whether packets are marked stereo, and whether left and right audio differ. Mono microphone input still results in pseudo-stereo. Rejoin voice after changing this setting.",
     options: [
       { value: "preserve", label: "Preserve source channels" },
       { value: "force-stereo", label: "Force 2-channel Opus + encoder-boundary pseudo-stereo" },
@@ -46,7 +46,7 @@ const settings = phoenix.settings.define({
   bitrate: {
     type: "number",
     title: "Opus bitrate (kbit/s)",
-    description: "Applied live to each existing voice encoder immediately before its next encoded frame. No voice-channel reconnect is needed. The Opus readbacks show what each setting was last applied as.",
+    description: "Applies to active voice encoders before the next frame. No reconnect is needed. Opus readbacks show the last-applied settings.",
     min: 64,
     max: 512,
     step: 16,
@@ -56,7 +56,7 @@ const settings = phoenix.settings.define({
   complexity: {
     type: "number",
     title: "Opus complexity",
-    description: "Applied live to each existing voice encoder immediately before its next encoded frame. No voice-channel reconnect is needed. The Opus readbacks show what each setting was last applied as.",
+    description: "Takes effect on active voice encoders before the next frame. No reconnect needed. Opus readbacks show the current applied settings.",
     min: 1,
     max: 10,
     step: 1,
@@ -66,7 +66,7 @@ const settings = phoenix.settings.define({
   bandwidthPolicy: {
     type: "select",
     title: "Opus bandwidth policy",
-    description: "Automatic selection is recommended: it sets the maximum allowed bandpass to fullband while leaving the actual bandpass decision to Opus, which can narrow it when bitrate is constrained. Fixed fullband preserves the previous behavior and can reduce quality at lower bitrates.",
+    description: "Automatic is recommended. It allows fullband audio while letting Opus narrow the band when bitrate is limited. Fixed fullband keeps the old behavior and may reduce quality at lower bitrates.",
     options: [
       { value: "auto", label: "Automatic (up to fullband)" },
       { value: "fixed-fullband", label: "Fixed fullband (legacy)" },
@@ -77,14 +77,14 @@ const settings = phoenix.settings.define({
   inbandFec: {
     type: "switch",
     title: "Enable in-band FEC",
-    description: "Optional recovery data for packet loss. Opus FEC is only applicable to its LPC/SILK layer; with Music signal mode enabled StereoStage uses FEC mode 2 so it does not force a switch to SILK. With Voice signal mode it uses mode 1, which may switch to SILK when loss is expected to be high. The receiving decoder must request FEC to use the redundancy. Off by default.",
+    description: "Optional recovery for lost packets. Opus FEC works only with its SILK layer. In Music mode, StereoStage avoids forcing a switch to SILK; in Voice mode, it may switch to SILK when packet loss is expected to be high. The receiver must request FEC to use the recovery data. Off by default.",
     default: false,
     onChange: () => requestApply(),
   },
   packetLossPercent: {
     type: "number",
     title: "Expected packet loss (%)",
-    description: "Tells Opus what packet-loss rate to optimize against (0–100%). Higher values trade some quality on clean connections for greater resilience under loss. This does not measure actual loss; use your call/network statistics to choose a realistic value.",
+    description: "Sets the packet-loss rate Opus should prepare for (0–100%). Higher values may reduce quality on stable connections but improve resilience to packet loss. This setting doesn’t measure actual loss, so choose a value based on your call or network stats.",
     min: 0,
     max: 100,
     step: 1,
@@ -94,14 +94,14 @@ const settings = phoenix.settings.define({
   musicSignal: {
     type: "switch",
     title: "Music signal mode",
-    description: "Applied live before the next encoded frame. Biases Opus toward MDCT/music coding. With FEC enabled, this selects the conservative FEC mode that does not necessarily force a switch to SILK. The actual FEC benefit still depends on the selected codec layer and receiving decoder.",
+    description: "Applies before the next encoded frame and favors music-style coding. With FEC enabled, it uses a cautious mode that doesn’t force a switch to SILK. FEC effectiveness still depends on the codec layer and receiving decoder.",
     default: true,
     onChange: () => requestApply(),
   },
   gainDb: {
     type: "number",
     title: "Microphone gain (dB)",
-    description: "Live PCM16 capture gain in dB. Applies only to genuine stereo-origin capture; mono-origin capture is left untouched.",
+    description: "Sets live PCM16 capture gain in dB. Applies only to stereo-origin audio; mono audio is unchanged.",
     min: -12,
     max: 18,
     step: 0.5,
@@ -111,7 +111,7 @@ const settings = phoenix.settings.define({
   stereoWidth: {
     type: "number",
     title: "Stereo width (%)",
-    description: "Controls synthetic side width. If Phoenix's voice-processing stage collapses the mic to dual-mono, StereoStage generates a side signal at the final Opus encoder input using the selected Diffuse all-pass algorithm (default) or Classic 7 ms delay (fallback). This is pseudo-stereo, not recovered microphone stereo.",
+    description: "Controls stereo width. If Phoenix turns the mic audio into dual-mono, StereoStage adds a side signal before Opus encoding, using Diffuse (default) or Classic 7 ms delay. This creates pseudo-stereo; it doesn’t restore the mic’s original stereo.",
     min: 0,
     max: 200,
     step: 5,
@@ -121,7 +121,7 @@ const settings = phoenix.settings.define({
   stereoAlgorithm: {
     type: "select",
     title: "Mono-to-stereo algorithm",
-    description: "Selects how the synthetic side channel is generated when the verified stereo Opus input is mono-like. Diffuse is the recommended default: its four-stage all-pass side path avoids relying on one discrete 7 ms delay. Classic remains available as a simpler compatibility fallback. Both keep bass centered and reconstruct L/R as mid plus/minus side; genuine stereo input passes through unchanged.",
+    description: "Chooses how to create a side channel when stereo input is mono-like. Diffuse (recommended) uses a four-stage all-pass filter; Classic is a simpler 7 ms delay. Both keep bass centered. Genuine stereo passes through unchanged.",
     options: [
       { value: "classic", label: "Classic 7 ms delay (fallback)" },
       { value: "diffuse", label: "Diffuse all-pass (recommended)" },
@@ -132,7 +132,7 @@ const settings = phoenix.settings.define({
   balance: {
     type: "number",
     title: "Left / right balance",
-    description: "Live left/right level balance applied only to genuine stereo-origin capture buffers. Mono-origin capture is left untouched.",
+    description: "Adjusts left/right balance in real time for stereo audio. Mono audio is unchanged.",
     min: -100,
     max: 100,
     step: 1,
@@ -142,7 +142,7 @@ const settings = phoenix.settings.define({
   limiter: {
     type: "switch",
     title: "Soft peak limiter",
-    description: "Applies a soft saturation limiter only to genuine stereo-origin capture samples. Mono-origin capture is left untouched.",
+    description: "Applies a soft-saturation limiter to stereo audio only. Mono audio is unchanged.",
     default: true,
     onChange: () => requestApply(),
   },
@@ -154,12 +154,12 @@ const settings = phoenix.settings.define({
   resetSessionStats: {
     type: "button",
     title: "Reset session statistics",
-    description: "Reset capture and Opus activity counters without changing audio settings or detaching hooks. Use before reconnecting to voice for a fresh measurement window.",
+    description: "Resets capture and Opus activity counters without changing audio settings or hooks. Use before reconnecting to start fresh measurements.",
     onPress: () => resetSessionStats(),
   },
   showStatus: {
     type: "notice",
-    title: "Status is written to the Sunbird Console. Check phoenix.ready and the Phoenix/WASAPI hooks first. The root opusCtl object reports checked Opus settings. Auto bandwidth mode performs ten SET calls per application (including clearing any previous fixed-bandwidth override); fixed-fullband mode performs nine. Each application performs eleven GET readbacks. A zero SET/GET failure count is expected. lastGetSuccessMask 2047 means all eleven readbacks succeeded; lastReadbackMatchMask 511 means all nine requested controls matched their policy-specific readbacks. SET failure bits 0–8 identify bitrate, complexity, VBR, DTX, bandwidth policy, signal, force channels, FEC and expected packet loss; GET failure bits 0–10 identify application, bitrate, complexity, VBR, DTX, current bandwidth, signal, force channels, maximum bandwidth, FEC and expected packet loss. lastReadback.bandwidth is the configured bandpass selector (OPUS_AUTO in automatic mode or an explicit bandpass in fixed mode); maxBandwidth is the configured maximum cap. lastRequested.bandwidthPolicy is 0=automatic and 1=fixed fullband. inbandFec readback is 0=off, 1=FEC with possible SILK switching, and 2=FEC without necessarily switching to SILK for music. liveApplyCalls counts updates applied to existing encoders immediately before their next frame. Application 2048 is VOIP and 2049 is AUDIO; bandwidth 1105 is FULLBAND; signal 3001 is VOICE and 3002 is MUSIC; forceChannels is 1 for mono or 2 for stereo. These settings do not reconnect or reinitialize voice encoders. WASAPI status also reports silent, discontinuity and timestamp-error packet flags. Use Reset session statistics before reconnecting for a fresh measurement window. opusAveragePayloadBitrateBps is the average local Opus payload rate over encoded frame duration; it excludes returns of 2 bytes or fewer because Opus says those frames need not be transmitted. It is not network/RTP bitrate. opusNoTransmitFrames counts those short returns. opusEncodeErrors counts negative encoder returns. The payload-size fields show the packet byte distribution. Input-level fields divide encoded frames into RMS bands: below -80 dBFS, -80 to -60, -60 to -40, -40 to -20, and at/above -20 dBFS. FEC mode is 0=off, 1=enabled with voice-oriented SILK fallback allowed, and 2=enabled without necessarily switching to SILK for music. opusCtl.lastGetSuccessMask 2047 means all eleven GET readbacks succeeded; lastReadbackMatchMask 511 means all nine requested controls match their readbacks. SET failure mask bits 0–8 identify bitrate, complexity, VBR, DTX, bandwidth policy, signal, force channels, FEC and expected packet loss; GET failure mask bits 0–10 identify application, bitrate, complexity, VBR, DTX, current bandwidth, signal, force channels, maximum bandwidth, FEC and expected packet loss. Automatic bandwidth uses OPUS_SET_BANDWIDTH(OPUS_AUTO) plus OPUS_SET_MAX_BANDWIDTH(fullband); fixed mode uses OPUS_SET_BANDWIDTH(fullband). The lastRequested.bandwidthPolicy field is 0=automatic and 1=fixed fullband. opusCtl.liveApplyCalls counts settings updates applied to existing encoders before their next frame. pseudoStereoAlgorithm 0 is Classic 7 ms delay (fallback) and 1 is Diffuse all-pass (default). opusInputFramesMonoLikeQuiet counts stereo-layout frames below the pseudo-stereo signal gate; opusInputFramesAlreadyStereo counts frames that already have meaningful L/R difference; opusInputFramesMonoLikeUnwidened counts mono-like frames above the signal gate that were not modified. opusEncoderNewAlreadyStereoCalls counts constructor calls where Phoenix already supplied stereo mode, so no channel-mode override was needed. Stereo TOC is local encoder evidence, not remote delivery confirmation. The native Opus DSP state cache keeps four encoder histories per encode thread. Check opusDspStateCacheSlots=4; opusDspStateCacheHits should rise during steady encoding; opusDspStateCacheMisses counts first use or reinitialization; opusDspStateCacheEvictions should remain zero. Nonzero evictions mean more than four encoder instances are sharing one encode thread and an older history had to be recycled. opusDspAlgorithmResets counts algorithm switches; opusDspNonfiniteResets counts filter-history resets after non-finite PCM. Cache entries also carry an encoder-generation tag so a recycled Opus pointer does not inherit an old stream's history.",
+    title: "The plugin shows audio capture status, Opus settings, encoding stats, pseudo-stereo activity, and DSP cache health in the Sunbird Console.",
   },
 });
 
