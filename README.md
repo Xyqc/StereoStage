@@ -211,4 +211,10 @@ Before sharing diagnostics, redact endpoint GUIDs, local usernames, private logs
 - Native module: Rust
 - Plugin: JavaScript
 
-No license has been added yet. Unless a license file is added, the source remains under the copyright holder's default rights; do not assume permission to redistribute or reuse it.
+## License
+
+StereoStage is released under the [MIT License](LICENSE).
+
+You may use, modify, and redistribute the project, including in commercial projects, provided the copyright and license notice are included with copies or substantial portions of the software. The license is provided without warranty. See the [full license text](LICENSE) for the exact terms.
+
+This license applies to the original StereoStage project files. Third-party software, SDKs, APIs and trademarks remain subject to their own licenses and terms.
