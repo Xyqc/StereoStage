@@ -18,8 +18,14 @@ const OPUS_APPLICATION_VOIP: i32 = 2048;
 const OPUS_APPLICATION_AUDIO: i32 = 2049;
 const OPUS_SET_BITRATE_REQUEST: i32 = 4002;
 const OPUS_SET_VBR_REQUEST: i32 = 4006;
+const OPUS_SET_MAX_BANDWIDTH_REQUEST: i32 = 4004;
+const OPUS_GET_MAX_BANDWIDTH_REQUEST: i32 = 4005;
 const OPUS_SET_BANDWIDTH_REQUEST: i32 = 4008;
 const OPUS_SET_COMPLEXITY_REQUEST: i32 = 4010;
+const OPUS_SET_INBAND_FEC_REQUEST: i32 = 4012;
+const OPUS_GET_INBAND_FEC_REQUEST: i32 = 4013;
+const OPUS_SET_PACKET_LOSS_PERC_REQUEST: i32 = 4014;
+const OPUS_GET_PACKET_LOSS_PERC_REQUEST: i32 = 4015;
 const OPUS_SET_DTX_REQUEST: i32 = 4016;
 const OPUS_SET_FORCE_CHANNELS_REQUEST: i32 = 4022;
 const OPUS_SET_SIGNAL_REQUEST: i32 = 4024;
@@ -32,12 +38,15 @@ const OPUS_GET_DTX_REQUEST: i32 = 4017;
 const OPUS_GET_FORCE_CHANNELS_REQUEST: i32 = 4023;
 const OPUS_GET_SIGNAL_REQUEST: i32 = 4025;
 const OPUS_OK: i32 = 0;
+const OPUS_AUTO: i32 = -1000;
 const OPUS_BANDWIDTH_FULLBAND: i32 = 1105;
 const OPUS_SIGNAL_MUSIC: i32 = 3002;
 const MAX_FRAME_SAMPLES: usize = 5760;
 const ENABLE_OPUS_BOUNDARY_PSEUDO_STEREO: bool = true;
 const ENCODER_SLOTS: usize = 128;
 const OPUS_DSP_STATE_CACHE_SLOTS: usize = 4;
+const OPUS_GET_READBACK_COUNT: usize = 11;
+const OPUS_SET_REQUEST_COUNT: usize = 9;
 
 // Final-stage fallback for Phoenix pipelines that accept a stereo encoder but
 // hand it dual-mono PCM after their own voice-processing stage. The owned
@@ -260,6 +269,11 @@ static WIDTH_BITS: AtomicUsize = AtomicUsize::new(1.0f32.to_bits() as usize);
 static BALANCE_BITS: AtomicUsize = AtomicUsize::new(0f32.to_bits() as usize);
 static BITRATE: AtomicI32 = AtomicI32::new(256_000);
 static COMPLEXITY: AtomicI32 = AtomicI32::new(10);
+static BANDWIDTH_POLICY: AtomicI32 = AtomicI32::new(0); // 0=maximum bandwidth cap, 1=fixed fullband
+static INBAND_FEC: AtomicBool = AtomicBool::new(false);
+static PACKET_LOSS_PERCENT: AtomicI32 = AtomicI32::new(0);
+static OPUS_CONFIG_REVISION: AtomicU64 = AtomicU64::new(0); // even=stable, odd=config writer active
+static CONFIG_UPDATE_LOCK: Mutex<()> = Mutex::new(());
 static CREATE_HOOKED: AtomicBool = AtomicBool::new(false);
 static ENCODE_HOOKED: AtomicBool = AtomicBool::new(false); // opus_encode_float
 static MONO_ENCODERS: AtomicU64 = AtomicU64::new(0);
@@ -279,6 +293,8 @@ static CTL_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 // initialized encoder; counters aggregate the current session.
 static OPUS_CTL_APPLY_CALLS: AtomicU64 = AtomicU64::new(0);
 static OPUS_CTL_APPLY_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static OPUS_CTL_LIVE_APPLY_CALLS: AtomicU64 = AtomicU64::new(0);
+static OPUS_CTL_APPLY_LOCK: Mutex<()> = Mutex::new(());
 static OPUS_CTL_SET_CALLS: AtomicU64 = AtomicU64::new(0);
 static OPUS_CTL_SET_FAILURES: AtomicU64 = AtomicU64::new(0);
 static OPUS_CTL_GET_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -290,14 +306,16 @@ static OPUS_CTL_LAST_FAILURE_CODE: AtomicI32 = AtomicI32::new(-999);
 static OPUS_CTL_LAST_FAILURE_REQUEST: AtomicI32 = AtomicI32::new(-1);
 static OPUS_CTL_LAST_ENCODER_CHANNELS: AtomicI32 = AtomicI32::new(-1);
 static OPUS_CTL_LAST_READBACK_MATCH_MASK: AtomicUsize = AtomicUsize::new(0);
-static OPUS_CTL_LAST_REQUESTED: [AtomicI32; 7] = [
+static OPUS_CTL_LAST_REQUESTED: [AtomicI32; OPUS_SET_REQUEST_COUNT] = [
     AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
     AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
-    AtomicI32::new(-1),
+    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
 ];
-static OPUS_CTL_LAST_READBACK: [AtomicI32; 8] = [
-    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
-    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
+static OPUS_CTL_LAST_READBACK: [AtomicI32; OPUS_GET_READBACK_COUNT] = [
+    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
+    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
+    AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1),
+    AtomicI32::new(-1), AtomicI32::new(-1),
 ];
 static HOOK_TARGET_CREATE: AtomicUsize = AtomicUsize::new(0);
 static HOOK_TARGET_ENCODE: AtomicUsize = AtomicUsize::new(0);
@@ -341,6 +359,7 @@ struct EncoderSlot {
     encoder: AtomicUsize,
     generation: AtomicU64,
     channel_info: AtomicUsize, // low byte = source channels; next byte = encoded channels
+    opus_config_revision: AtomicU64,
 }
 impl EncoderSlot {
     const fn new() -> Self {
@@ -348,6 +367,7 @@ impl EncoderSlot {
             encoder: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             channel_info: AtomicUsize::new(0),
+            opus_config_revision: AtomicU64::new(0),
         }
     }
 }
@@ -396,6 +416,9 @@ struct Config {
     bitrate: i32,
     complexity: i32,
     music: bool,
+    bandwidth_policy: i32,
+    inband_fec: bool,
+    packet_loss_percent: i32,
     stereo_algorithm: i32,
 }
 
@@ -410,7 +433,25 @@ fn config() -> Config {
         bitrate: BITRATE.load(Ordering::Relaxed).clamp(16_000, 512_000),
         complexity: COMPLEXITY.load(Ordering::Relaxed).clamp(1, 10),
         music: MUSIC_SIGNAL.load(Ordering::Relaxed),
+        bandwidth_policy: BANDWIDTH_POLICY.load(Ordering::Relaxed).clamp(0, 1),
+        inband_fec: INBAND_FEC.load(Ordering::Relaxed),
+        packet_loss_percent: PACKET_LOSS_PERCENT.load(Ordering::Relaxed).clamp(0, 100),
         stereo_algorithm: STEREO_ALGORITHM.load(Ordering::Relaxed).clamp(0, 1),
+    }
+}
+
+fn config_snapshot() -> (Config, u64) {
+    loop {
+        let before = OPUS_CONFIG_REVISION.load(Ordering::Acquire);
+        if (before & 1) != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let snapshot = config();
+        let after = OPUS_CONFIG_REVISION.load(Ordering::Acquire);
+        if before == after {
+            return (snapshot, after);
+        }
     }
 }
 
@@ -431,6 +472,8 @@ fn update_config(raw: &str) -> String {
     if fields.len() < 9 {
         return "Invalid config: expected 9 pipe-separated values.".to_owned();
     }
+    let _config_guard = CONFIG_UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    OPUS_CONFIG_REVISION.fetch_add(1, Ordering::AcqRel); // mark the snapshot as being updated
     ENABLED.store(parse_bool(fields[0]), Ordering::Relaxed);
     FORCE_STEREO.store(parse_bool(fields[1]), Ordering::Relaxed);
     GAIN_DB_BITS.store(parse_f32(fields.get(2), 0.0).clamp(-24.0, 24.0).to_bits() as usize, Ordering::Relaxed);
@@ -441,9 +484,13 @@ fn update_config(raw: &str) -> String {
     COMPLEXITY.store(parse_i32(fields.get(7), 10).clamp(1, 10), Ordering::Relaxed);
     MUSIC_SIGNAL.store(parse_bool(fields[8]), Ordering::Relaxed);
     STEREO_ALGORITHM.store(parse_i32(fields.get(9), 1).clamp(0, 1), Ordering::Relaxed);
+    BANDWIDTH_POLICY.store(parse_i32(fields.get(10), 0).clamp(0, 1), Ordering::Relaxed);
+    INBAND_FEC.store(parse_bool(fields.get(11).copied().unwrap_or("0")), Ordering::Relaxed);
+    PACKET_LOSS_PERCENT.store(parse_i32(fields.get(12), 0).clamp(0, 100), Ordering::Relaxed);
     #[cfg(windows)]
     wasapi::set_force_stereo_mode(ENABLED.load(Ordering::Relaxed) && FORCE_STEREO.load(Ordering::Relaxed));
     wasapi::set_processing_enabled(ENABLED.load(Ordering::Relaxed));
+    OPUS_CONFIG_REVISION.fetch_add(1, Ordering::Release); // publish the complete snapshot
     format!("Configuration stored. This diagnostic build preserves the original WASAPI microphone capture format even in Force 2-channel mode; stereo send is isolated to the Phoenix/Opus path. Mono-origin capture remains untouched. Mono-to-stereo algorithm {}: 0=Classic 7 ms delay fallback, 1=Diffuse all-pass default. Reconnect voice after changing channel mode. Equalizer APO settings are not changed.", STEREO_ALGORITHM.load(Ordering::Relaxed))
 }
 
@@ -460,6 +507,7 @@ fn register_encoder(encoder: *mut c_void, source_channels: i32, encoded_channels
             slot.encoder.store(0, Ordering::Release);
             slot.channel_info.store((source_channels as usize & 0xff) | ((encoded_channels as usize & 0xff) << 8), Ordering::Relaxed);
             slot.generation.store(generation, Ordering::Relaxed);
+            slot.opus_config_revision.store(0, Ordering::Relaxed);
             slot.encoder.store(encoder as usize, Ordering::Release);
             return;
         }
@@ -468,6 +516,7 @@ fn register_encoder(encoder: *mut c_void, source_channels: i32, encoded_channels
     slot.encoder.store(0, Ordering::Release);
     slot.channel_info.store((source_channels as usize & 0xff) | ((encoded_channels as usize & 0xff) << 8), Ordering::Relaxed);
     slot.generation.store(generation, Ordering::Relaxed);
+    slot.opus_config_revision.store(0, Ordering::Relaxed);
     slot.encoder.store(encoder as usize, Ordering::Release);
 }
 
