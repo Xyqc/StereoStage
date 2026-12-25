@@ -536,6 +536,29 @@ fn encoder_metadata(encoder: *mut c_void) -> Option<(usize, usize, u64)> {
     None
 }
 
+fn encoder_settings_slot(encoder: *mut c_void, generation: u64) -> Option<&'static EncoderSlot> {
+    let key = encoder as usize;
+    for slot in &ENCODERS {
+        if slot.encoder.load(Ordering::Acquire) == key {
+            let generation_before = slot.generation.load(Ordering::Relaxed);
+            let encoder_after = slot.encoder.load(Ordering::Acquire);
+            let generation_after = slot.generation.load(Ordering::Relaxed);
+            if generation_before == generation_after && generation_after == generation && encoder_after == key {
+                return Some(slot);
+            }
+        }
+    }
+    None
+}
+
+fn mark_encoder_opus_revision(encoder: *mut c_void, generation: u64, revision: u64) {
+    if let Some(slot) = encoder_settings_slot(encoder, generation) {
+        if OPUS_CONFIG_REVISION.load(Ordering::Acquire) == revision {
+            slot.opus_config_revision.store(revision, Ordering::Release);
+        }
+    }
+}
+
 fn encoder_channels(encoder: *mut c_void) -> Option<(usize, usize)> {
     encoder_metadata(encoder).map(|(source, encoded, _)| (source, encoded))
 }
@@ -608,10 +631,18 @@ unsafe fn opus_ctl_get(ctl: OpusCtl, encoder: *mut c_void, request: i32, output:
     }
 }
 
-fn opus_ctl_readback_match_mask(requested: &[i32; 7], readback: &[i32; 8], get_success_mask: usize) -> usize {
+fn opus_ctl_readback_match_mask(
+    requested: &[i32; OPUS_SET_REQUEST_COUNT],
+    readback: &[i32; OPUS_GET_READBACK_COUNT],
+    get_success_mask: usize,
+    bandwidth_policy: i32,
+) -> usize {
+    // Requested-control bit -> successful GET slot. Bit 4 uses MAX_BANDWIDTH
+    // in automatic mode, and current BANDWIDTH in fixed compatibility mode.
+    let mapping = [1usize, 2, 3, 4, if bandwidth_policy == 0 { 8 } else { 5 }, 6, 7, 9, 10];
     let mut match_mask = 0usize;
-    for index in 0..7 {
-        let readback_index = index + 1; // GET index zero is encoder application.
+    for index in 0..OPUS_SET_REQUEST_COUNT {
+        let readback_index = mapping[index];
         if (get_success_mask & (1usize << readback_index)) != 0
             && requested[index] == readback[readback_index]
         {
@@ -621,14 +652,22 @@ fn opus_ctl_readback_match_mask(requested: &[i32; 7], readback: &[i32; 8], get_s
     match_mask
 }
 
-fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config) {
+fn requested_fec_mode(cfg: Config) -> i32 {
+    if !cfg.inband_fec { 0 }
+    else if cfg.music { 2 }
+    else { 1 }
+}
+
+fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config) -> bool {
+    let _apply_guard = OPUS_CTL_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     OPUS_CTL_APPLY_CALLS.fetch_add(1, Ordering::Relaxed);
     let requested_channels = if encoded_channels == 2 { 2 } else { 1 };
+    let fec_mode = requested_fec_mode(cfg);
     OPUS_CTL_LAST_ENCODER_CHANNELS.store(encoded_channels, Ordering::Release);
     let requested = [
         cfg.bitrate, cfg.complexity, 1, 0, OPUS_BANDWIDTH_FULLBAND,
         if cfg.music { OPUS_SIGNAL_MUSIC } else { 3001 },
-        requested_channels,
+        requested_channels, fec_mode, cfg.packet_loss_percent,
     ];
     for (index, value) in requested.iter().enumerate() {
         OPUS_CTL_LAST_REQUESTED[index].store(*value, Ordering::Release);
@@ -644,25 +683,35 @@ fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config)
     let address = CTL_ADDRESS.load(Ordering::Acquire);
     if address == 0 || encoder.is_null() {
         OPUS_CTL_APPLY_SKIPPED.fetch_add(1, Ordering::Relaxed);
-        return;
+        return false;
     }
 
-    // Preserve the current 0.7.7 audio settings. Check every SET result and
-    // query the resulting encoder state; continue even if one CTL is rejected.
+    // These calls run on the encoder's thread: at creation, or immediately
+    // before its next encode call after settings change. No concurrent CTL/encode.
     let ctl: OpusCtl = unsafe { transmute(address) };
 
     unsafe {
-        // SET failure mask bits: bitrate, complexity, VBR, DTX, bandwidth, signal, force channels.
+        // SET failure bits: bitrate, complexity, VBR, DTX, bandwidth policy,
+        // signal, force channels, FEC and expected packet loss.
         opus_ctl_set(ctl, encoder, OPUS_SET_BITRATE_REQUEST, cfg.bitrate, 0);
         opus_ctl_set(ctl, encoder, OPUS_SET_COMPLEXITY_REQUEST, cfg.complexity, 1);
         opus_ctl_set(ctl, encoder, OPUS_SET_VBR_REQUEST, 1, 2);
         opus_ctl_set(ctl, encoder, OPUS_SET_DTX_REQUEST, 0, 3);
-        opus_ctl_set(ctl, encoder, OPUS_SET_BANDWIDTH_REQUEST, OPUS_BANDWIDTH_FULLBAND, 4);
+        if cfg.bandwidth_policy == 0 {
+            // Clear any previous fixed override, then allow bitrate-driven selection.
+            opus_ctl_set(ctl, encoder, OPUS_SET_BANDWIDTH_REQUEST, OPUS_AUTO, 4);
+            opus_ctl_set(ctl, encoder, OPUS_SET_MAX_BANDWIDTH_REQUEST, OPUS_BANDWIDTH_FULLBAND, 4);
+        } else {
+            // Compatibility option: pin the current legacy fullband behavior.
+            opus_ctl_set(ctl, encoder, OPUS_SET_BANDWIDTH_REQUEST, OPUS_BANDWIDTH_FULLBAND, 4);
+        }
         opus_ctl_set(ctl, encoder, OPUS_SET_SIGNAL_REQUEST, if cfg.music { OPUS_SIGNAL_MUSIC } else { 3001 }, 5);
-        opus_ctl_set(ctl, encoder, OPUS_SET_FORCE_CHANNELS_REQUEST, if encoded_channels == 2 { 2 } else { 1 }, 6);
+        opus_ctl_set(ctl, encoder, OPUS_SET_FORCE_CHANNELS_REQUEST, requested_channels, 6);
+        opus_ctl_set(ctl, encoder, OPUS_SET_INBAND_FEC_REQUEST, fec_mode, 7);
+        opus_ctl_set(ctl, encoder, OPUS_SET_PACKET_LOSS_PERC_REQUEST, cfg.packet_loss_percent, 8);
 
-        // GET success/failure mask bits: application, bitrate, complexity, VBR,
-        // DTX, bandwidth, signal, forced channel mode (bit 0 through bit 7).
+        // GET slots: application, bitrate, complexity, VBR, DTX, current bandwidth,
+        // signal, force channels, maximum bandwidth, in-band FEC, packet-loss hint.
         opus_ctl_get(ctl, encoder, OPUS_GET_APPLICATION_REQUEST, &OPUS_CTL_LAST_READBACK[0], 0);
         opus_ctl_get(ctl, encoder, OPUS_GET_BITRATE_REQUEST, &OPUS_CTL_LAST_READBACK[1], 1);
         opus_ctl_get(ctl, encoder, OPUS_GET_COMPLEXITY_REQUEST, &OPUS_CTL_LAST_READBACK[2], 2);
@@ -671,9 +720,11 @@ fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config)
         opus_ctl_get(ctl, encoder, OPUS_GET_BANDWIDTH_REQUEST, &OPUS_CTL_LAST_READBACK[5], 5);
         opus_ctl_get(ctl, encoder, OPUS_GET_SIGNAL_REQUEST, &OPUS_CTL_LAST_READBACK[6], 6);
         opus_ctl_get(ctl, encoder, OPUS_GET_FORCE_CHANNELS_REQUEST, &OPUS_CTL_LAST_READBACK[7], 7);
+        opus_ctl_get(ctl, encoder, OPUS_GET_MAX_BANDWIDTH_REQUEST, &OPUS_CTL_LAST_READBACK[8], 8);
+        opus_ctl_get(ctl, encoder, OPUS_GET_INBAND_FEC_REQUEST, &OPUS_CTL_LAST_READBACK[9], 9);
+        opus_ctl_get(ctl, encoder, OPUS_GET_PACKET_LOSS_PERC_REQUEST, &OPUS_CTL_LAST_READBACK[10], 10);
     }
 
-    // Compare requested values with readbacks only when the matching GET succeeded.
     let requested_snapshot = requested;
     let readback_snapshot = [
         OPUS_CTL_LAST_READBACK[0].load(Ordering::Acquire),
@@ -684,15 +735,40 @@ fn apply_opus_settings(encoder: *mut c_void, encoded_channels: i32, cfg: Config)
         OPUS_CTL_LAST_READBACK[5].load(Ordering::Acquire),
         OPUS_CTL_LAST_READBACK[6].load(Ordering::Acquire),
         OPUS_CTL_LAST_READBACK[7].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[8].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[9].load(Ordering::Acquire),
+        OPUS_CTL_LAST_READBACK[10].load(Ordering::Acquire),
     ];
     let get_success = OPUS_CTL_LAST_GET_SUCCESS_MASK.load(Ordering::Acquire);
-    let match_mask = opus_ctl_readback_match_mask(&requested_snapshot, &readback_snapshot, get_success);
+    let match_mask = opus_ctl_readback_match_mask(
+        &requested_snapshot,
+        &readback_snapshot,
+        get_success,
+        cfg.bandwidth_policy,
+    );
     OPUS_CTL_LAST_READBACK_MATCH_MASK.store(match_mask, Ordering::Release);
+    true
+}
+
+fn apply_pending_opus_settings(
+    encoder: *mut c_void,
+    encoded_channels: i32,
+    generation: u64,
+    cfg: Config,
+    revision: u64,
+) {
+    let Some(slot) = encoder_settings_slot(encoder, generation) else { return; };
+    if slot.opus_config_revision.load(Ordering::Acquire) == revision { return; }
+    if apply_opus_settings(encoder, encoded_channels, cfg) {
+        OPUS_CTL_LIVE_APPLY_CALLS.fetch_add(1, Ordering::Relaxed);
+        mark_encoder_opus_revision(encoder, generation, revision);
+    }
 }
 
 fn reset_opus_ctl_stats() {
     OPUS_CTL_APPLY_CALLS.store(0, Ordering::Relaxed);
     OPUS_CTL_APPLY_SKIPPED.store(0, Ordering::Relaxed);
+    OPUS_CTL_LIVE_APPLY_CALLS.store(0, Ordering::Relaxed);
     OPUS_CTL_SET_CALLS.store(0, Ordering::Relaxed);
     OPUS_CTL_SET_FAILURES.store(0, Ordering::Relaxed);
     OPUS_CTL_GET_CALLS.store(0, Ordering::Relaxed);
@@ -712,9 +788,10 @@ fn opus_ctl_status_json() -> String {
     let requested = &OPUS_CTL_LAST_REQUESTED;
     let values = &OPUS_CTL_LAST_READBACK;
     format!(
-        "{{\"available\":{},\"applyCalls\":{},\"applySkippedNoAddress\":{},\"setCalls\":{},\"setFailures\":{},\"getCalls\":{},\"getFailures\":{},\"lastSetFailureMask\":{},\"lastGetFailureMask\":{},\"lastGetSuccessMask\":{},\"lastReadbackMatchMask\":{},\"lastFailureCode\":{},\"lastFailureRequest\":{},\"lastEncoderChannels\":{},\"lastRequested\":{{\"bitrate\":{},\"complexity\":{},\"vbr\":{},\"dtx\":{},\"bandwidth\":{},\"signal\":{},\"forceChannels\":{}}},\"lastReadback\":{{\"application\":{},\"bitrate\":{},\"complexity\":{},\"vbr\":{},\"dtx\":{},\"bandwidth\":{},\"signal\":{},\"forceChannels\":{}}}}}",
+        "{{\"available\":{},\"applyCalls\":{},\"liveApplyCalls\":{},\"applySkippedNoAddress\":{},\"setCalls\":{},\"setFailures\":{},\"getCalls\":{},\"getFailures\":{},\"lastSetFailureMask\":{},\"lastGetFailureMask\":{},\"lastGetSuccessMask\":{},\"lastReadbackMatchMask\":{},\"lastFailureCode\":{},\"lastFailureRequest\":{},\"lastEncoderChannels\":{},\"lastRequested\":{{\"bitrate\":{},\"complexity\":{},\"vbr\":{},\"dtx\":{},\"bandwidth\":{},\"signal\":{},\"forceChannels\":{},\"inbandFec\":{},\"packetLossPercent\":{},\"bandwidthPolicy\":{}}},\"lastReadback\":{{\"application\":{},\"bitrate\":{},\"complexity\":{},\"vbr\":{},\"dtx\":{},\"bandwidth\":{},\"signal\":{},\"forceChannels\":{},\"maxBandwidth\":{},\"inbandFec\":{},\"packetLossPercent\":{}}}}}",
         CTL_ADDRESS.load(Ordering::Acquire) != 0,
         OPUS_CTL_APPLY_CALLS.load(Ordering::Relaxed),
+        OPUS_CTL_LIVE_APPLY_CALLS.load(Ordering::Relaxed),
         OPUS_CTL_APPLY_SKIPPED.load(Ordering::Relaxed),
         OPUS_CTL_SET_CALLS.load(Ordering::Relaxed),
         OPUS_CTL_SET_FAILURES.load(Ordering::Relaxed),
@@ -730,11 +807,14 @@ fn opus_ctl_status_json() -> String {
         requested[0].load(Ordering::Acquire), requested[1].load(Ordering::Acquire),
         requested[2].load(Ordering::Acquire), requested[3].load(Ordering::Acquire),
         requested[4].load(Ordering::Acquire), requested[5].load(Ordering::Acquire),
-        requested[6].load(Ordering::Acquire),
+        requested[6].load(Ordering::Acquire), requested[7].load(Ordering::Acquire),
+        requested[8].load(Ordering::Acquire), BANDWIDTH_POLICY.load(Ordering::Acquire),
         values[0].load(Ordering::Acquire), values[1].load(Ordering::Acquire),
         values[2].load(Ordering::Acquire), values[3].load(Ordering::Acquire),
         values[4].load(Ordering::Acquire), values[5].load(Ordering::Acquire),
         values[6].load(Ordering::Acquire), values[7].load(Ordering::Acquire),
+        values[8].load(Ordering::Acquire), values[9].load(Ordering::Acquire),
+        values[10].load(Ordering::Acquire),
     )
 }
 
@@ -1036,7 +1116,7 @@ unsafe extern "C" fn opus_encoder_create_detour(fs: i32, channels: i32, applicat
     let original_ptr = CREATE_ORIGINAL.load(Ordering::Acquire);
     if original_ptr.is_null() { return ptr::null_mut(); }
     let original: OpusEncoderCreate = unsafe { transmute(original_ptr) };
-    let cfg = config();
+    let (cfg, config_revision) = config_snapshot();
     let is_voice_encoder = fs == 48_000 && (application == OPUS_APPLICATION_VOIP || application == OPUS_APPLICATION_AUDIO);
     // Preserve the caller's channel count at the low-level Opus constructor.
     // Rewriting mono to stereo here can desynchronise an upstream wrapper that
@@ -1052,7 +1132,11 @@ unsafe extern "C" fn opus_encoder_create_detour(fs: i32, channels: i32, applicat
         register_encoder(encoder, channels, encoded_channels);
         if channels == 1 { MONO_ENCODERS.fetch_add(1, Ordering::Relaxed); }
         if channels == 2 { STEREO_ENCODERS.fetch_add(1, Ordering::Relaxed); }
-        if cfg.enabled { apply_opus_settings(encoder, encoded_channels, cfg); }
+        if cfg.enabled && apply_opus_settings(encoder, encoded_channels, cfg) {
+            if let Some((_, _, generation)) = encoder_metadata(encoder) {
+                mark_encoder_opus_revision(encoder, generation, config_revision);
+            }
+        }
     }
     encoder
 }
@@ -1062,7 +1146,7 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
     let original_ptr = ENCODE_ORIGINAL.load(Ordering::Acquire);
     if original_ptr.is_null() { return -1; }
     let original: OpusEncodeFloat = unsafe { transmute(original_ptr) };
-    let cfg = config();
+    let (cfg, config_revision) = config_snapshot();
     let mut encoder_pcm = pcm;
     let mut used_pseudo_stereo = false;
     let encoder_identity = encoder_metadata(encoder);
@@ -1070,6 +1154,12 @@ unsafe extern "C" fn opus_encode_float_detour(encoder: *mut c_void, pcm: *const 
     let stereo_layout_safe = encoder_layout
         .map(|(source, encoded)| stereo_pcm_layout_is_safe(source, encoded))
         .unwrap_or(false);
+
+    if cfg.enabled {
+        if let Some((_, encoded, generation)) = encoder_identity {
+            apply_pending_opus_settings(encoder, encoded as i32, generation, cfg, config_revision);
+        }
+    }
 
     if cfg.enabled && cfg.force_stereo && cfg.width > 0.0
         && encoder_layout == Some((1, 1))
@@ -1264,7 +1354,7 @@ mod tests {
     #[test]
     fn center_balance_is_unchanged_at_unity() {
         let mut pcm = [0.25, -0.25, 0.5, -0.5];
-        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true, stereo_algorithm: 0 };
+        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true, bandwidth_policy: 0, inband_fec: false, packet_loss_percent: 0, stereo_algorithm: 0 };
         process_stereo(&mut pcm, cfg);
         assert!((pcm[0] - 0.25).abs() < 1e-6);
         assert!((pcm[1] + 0.25).abs() < 1e-6);
@@ -1275,7 +1365,7 @@ mod tests {
     #[test]
     fn width_zero_collapses_side_to_mono() {
         let mut pcm = [1.0, -1.0];
-        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 0.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true, stereo_algorithm: 0 };
+        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 0.0, balance: 0.0, limiter: false, bitrate: 256000, complexity: 10, music: true, bandwidth_policy: 0, inband_fec: false, packet_loss_percent: 0, stereo_algorithm: 0 };
         process_stereo(&mut pcm, cfg);
         assert!((pcm[0] - 0.0).abs() < 1e-6);
         assert!((pcm[1] - 0.0).abs() < 1e-6);
@@ -1284,7 +1374,7 @@ mod tests {
     #[test]
     fn limiter_bounds_hot_samples() {
         let mut pcm = [5.0, -5.0];
-        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: true, bitrate: 256000, complexity: 10, music: true, stereo_algorithm: 0 };
+        let cfg = Config { enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0, balance: 0.0, limiter: true, bitrate: 256000, complexity: 10, music: true, bandwidth_policy: 0, inband_fec: false, packet_loss_percent: 0, stereo_algorithm: 0 };
         process_stereo(&mut pcm, cfg);
         assert!(pcm[0].abs() < 1.0);
         assert!(pcm[1].abs() < 1.0);
@@ -1302,24 +1392,56 @@ mod tests {
                 OPUS_GET_DTX_REQUEST,
                 OPUS_GET_FORCE_CHANNELS_REQUEST,
                 OPUS_GET_SIGNAL_REQUEST,
+                OPUS_GET_MAX_BANDWIDTH_REQUEST,
+                OPUS_GET_INBAND_FEC_REQUEST,
+                OPUS_GET_PACKET_LOSS_PERC_REQUEST,
             ],
-            [4001, 4003, 4007, 4009, 4011, 4017, 4023, 4025]
+            [4001, 4003, 4007, 4009, 4011, 4017, 4023, 4025, 4005, 4013, 4015]
         );
     }
 
     #[test]
-    fn opus_ctl_match_mask_requires_successful_matching_readbacks() {
-        let requested = [256_000, 10, 1, 0, 1105, 3002, 2];
-        let readback = [2049, 256_000, 10, 1, 0, 1105, 3002, 2];
-        assert_eq!(opus_ctl_readback_match_mask(&requested, &readback, 0xff), 0x7f);
+    fn opus_ctl_match_mask_requires_successful_policy_specific_readbacks() {
+        let requested = [256_000, 10, 1, 0, 1105, 3002, 2, 0, 5];
+        let readback = [2049, 256_000, 10, 1, 0, 1105, 3002, 2, 1105, 0, 5];
+        let all_gets = (1usize << OPUS_GET_READBACK_COUNT) - 1;
+        assert_eq!(opus_ctl_readback_match_mask(&requested, &readback, all_gets, 0), 0x1ff);
+        assert_eq!(opus_ctl_readback_match_mask(&requested, &readback, all_gets, 1), 0x1ff);
 
         let mut mismatch = readback;
         mismatch[3] = 0;
-        assert_eq!(opus_ctl_readback_match_mask(&requested, &mismatch, 0xff), 0x7b);
+        assert_eq!(opus_ctl_readback_match_mask(&requested, &mismatch, all_gets, 1), 0x1fb);
 
-        // If the bandwidth GET (bit 5) failed, its matching SET value is not
-        // credited in the SET/GET match mask (bandwidth is match bit 4).
-        assert_eq!(opus_ctl_readback_match_mask(&requested, &readback, 0xff & !(1 << 5)), 0x6f);
+        // Auto policy uses GET_MAX_BANDWIDTH (slot 8); fixed policy uses GET_BANDWIDTH (slot 5).
+        assert_eq!(opus_ctl_readback_match_mask(&requested, &readback, all_gets & !(1 << 8), 0), 0x1ef);
+        assert_eq!(opus_ctl_readback_match_mask(&requested, &readback, all_gets & !(1 << 5), 1), 0x1ef);
+    }
+
+    #[test]
+    fn opus_fec_mode_respects_music_signal_hint() {
+        let base = Config {
+            enabled: true, force_stereo: false, gain_db: 0.0, width: 1.0,
+            balance: 0.0, limiter: true, bitrate: 256_000, complexity: 10,
+            music: true, bandwidth_policy: 0, inband_fec: true,
+            packet_loss_percent: 5, stereo_algorithm: 1,
+        };
+        assert_eq!(requested_fec_mode(base), 2);
+        assert_eq!(requested_fec_mode(Config { music: false, ..base }), 1);
+        assert_eq!(requested_fec_mode(Config { inband_fec: false, ..base }), 0);
+    }
+
+    #[test]
+    fn bandwidth_policy_defaults_to_auto_and_clamps() {
+        assert_eq!(parse_i32(None, 0).clamp(0, 1), 0);
+        assert_eq!(parse_i32(Some(&"1"), 0).clamp(0, 1), 1);
+        assert_eq!(parse_i32(Some(&"2"), 0).clamp(0, 1), 1);
+    }
+
+    #[test]
+    fn expected_packet_loss_percent_is_clamped_to_opus_range() {
+        assert_eq!(parse_i32(Some(&"-5"), 0).clamp(0, 100), 0);
+        assert_eq!(parse_i32(Some(&"5"), 0).clamp(0, 100), 5);
+        assert_eq!(parse_i32(Some(&"150"), 0).clamp(0, 100), 100);
     }
 
     #[test]
