@@ -2,6 +2,7 @@
 name = "stereo_stage_native"
 version = "0.8.4"
 edition = "2021"
+license = "MIT"
 
 [lib]
 name = "stereo_stage_native"
