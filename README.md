@@ -124,15 +124,16 @@ The following settings are in the open 0.8.4 PR and are not part of the merged 0
 
 ### Opus control readback
 
-The top-level `opusCtl` object reports the most recently initialized 48 kHz voice encoder:
+The top-level `opusCtl` object reports the most recently initialized or live-updated 48 kHz voice encoder:
 
-- `setCalls` / `setFailures`: seven SET requests are attempted per encoder; failures are counted without suppressing later requests.
-- `getCalls` / `getFailures`: eight GET requests read application, bitrate, complexity, VBR, DTX, bandwidth, signal and forced channel mode.
-- `lastSetFailureMask`: bits 0–6 identify bitrate, complexity, VBR, DTX, bandwidth, signal and force-channel SET failures.
-- `lastGetFailureMask` / `lastGetSuccessMask`: bits 0–7 identify application, bitrate, complexity, VBR, DTX, bandwidth, signal and force-channel GET results. A success mask of `255` means all eight succeeded.
-- `lastReadbackMatchMask`: bits 0–6 indicate requested values that match successful GET readbacks; `127` means all seven match.
-- `lastRequested` and `lastReadback`: requested values and Opus-returned values. Bitrate is in bits/s; application `2048` is VOIP and `2049` is AUDIO; bandwidth `1105` is FULLBAND; signal `3001` is VOICE and `3002` is MUSIC; force channels `1` and `2` mean mono and stereo.
-- `lastFailureCode` / `lastFailureRequest`: most recent nonzero CTL return and request ID. The failure masks retain all failed control positions for the last initialized encoder.
+- `setCalls` / `setFailures`: automatic bandwidth mode issues ten SET calls per apply (including clearing an old fixed-bandwidth override); fixed-fullband mode issues nine. The nine requested control groups are bitrate, complexity, VBR, DTX, bandwidth policy, signal, force channels, FEC and expected packet loss. Failed requests are counted and later requests still run.
+- `getCalls` / `getFailures`: eleven GET requests read application, bitrate, complexity, VBR, DTX, current bandwidth, signal, forced channels, maximum bandwidth, FEC and expected packet loss.
+- `lastSetFailureMask`: bits 0–8 identify bitrate, complexity, VBR, DTX, bandwidth policy, signal, force-channel, FEC and packet-loss SET failures.
+- `lastGetFailureMask` / `lastGetSuccessMask`: bits 0–10 identify the eleven GET requests listed above. A success mask of `2047` means all eleven succeeded.
+- `lastReadbackMatchMask`: bits 0–8 indicate requested values that match successful, policy-specific GET readbacks; `511` means all nine requested control groups match.
+- `lastRequested` and `lastReadback`: requested values and Opus-returned values. `lastRequested.bandwidthPolicy` is `0` for automatic and `1` for fixed fullband. In automatic mode the requested maximum bandwidth is compared with `lastReadback.maxBandwidth`; in fixed mode requested fullband is compared with `lastReadback.bandwidth`. `lastReadback.inbandFec` is `0` (off), `1` (may switch to SILK) or `2` (does not necessarily force a switch to SILK for music). Bitrate is in bits/s; application `2048` is VOIP and `2049` is AUDIO; bandwidth `1105` is FULLBAND; signal `3001` is VOICE and `3002` is MUSIC; force channels `1` and `2` mean mono and stereo.
+- `liveApplyCalls`: settings updates applied to existing encoders immediately before their next encoded frame. The update is performed on the encoder's thread; no voice reconnect is needed for bitrate, complexity, bandwidth, FEC or expected packet-loss changes.
+- `lastFailureCode` / `lastFailureRequest`: most recent nonzero CTL return and request ID. Failure masks retain all failed control positions for the most recently applied encoder.
 
 These are encoder configuration readbacks, not a measure of the bitrate that every network packet actually uses. Reset session statistics clears the counters and last-encoder diagnostic snapshot.
 
@@ -169,7 +170,7 @@ This is a local encoder-output estimate, not the bitrate seen by a remote receiv
 - `Reset session statistics`: clears capture/Initialize and Phoenix/Opus activity counters while retaining hook readiness and the last negotiated-format snapshot. Reconnect to voice after resetting when you want a fresh codec-selection and capture-initialization window.
 - `opusPseudoStereoPackets` / `opusPseudoStereoFrames`: packets and frames modified by the encoder-boundary fallback.
 - `pseudoStereoLayoutBypassCalls`: calls bypassed because the known encoder was created with a mono PCM layout while Force 2-channel was active.
-- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in 0.8.3; the low-level Opus constructor no longer changes its caller's channel count.
+- `forcedMonoToStereo`: retained as a legacy status field and is always `0` in the 0.8.4 proposal; the low-level Opus constructor no longer changes its caller's channel count.
 - `pseudoStereoAlgorithm`: `0` is Classic 7 ms delay (fallback); `1` is Diffuse all-pass (default).
 - `lastInputLrDifferenceRatio`: left/right difference ratio for the most recently observed encode call; it is not a session average and can be zero on a quiet or identical final frame.
 
@@ -234,6 +235,7 @@ Do not publish personal device identifiers, endpoint GUIDs, local usernames, pri
 ## Compatibility and versioning
 
 The source version proposed by the open PR is `0.8.4`. It carries forward all merged 0.8.3 features and adds adaptive bandwidth selection, optional FEC and packet-loss hints, and live Opus control changes on the next encoder frame. It expands Opus SET/GET masks to cover the new controls. The four-slot per-encoder DSP cache, Diffuse default, 100% width, 300 Hz side high-pass and 16% base side coefficient are unchanged. No WASAPI file or capture-format behavior is modified; IAudioClient2 properties are observed-only and the RAW/system-processing bypass remains unimplemented. Version 0.8.4 is a proposal until the Windows build, 19 expected Rust tests and Phoenix runtime checks pass. The Windows build script runs the Rust test suite before the release build. Build the native module on Windows x64 before installing; the generated plugin bundle contains the SHA-256 of that exact local DLL. Do not reuse a previously generated `dist/stereo-stage.js` after changing native source.
+
 ## License
 
 No license has been added yet. Unless a license file is added, the source remains under the copyright holder's default rights; do not assume permission to redistribute or reuse it.
