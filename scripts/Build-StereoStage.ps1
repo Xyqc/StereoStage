@@ -99,35 +99,7 @@ else {
         }
         else {
             $SelectedLeaf = Split-Path -Path $SelectedDir -Leaf
-            if ($SelectedLeaf -match '^phoenix-\d+(\.\d+){1,3}
-foreach ($RuntimeHome in $Homes) {
-    $NativeCache = Join-Path $RuntimeHome 'native'
-    New-Item -ItemType Directory -Force -Path $NativeCache | Out-Null
-    $CachedDll = Join-Path $NativeCache ("{0}.dll" -f $Hash)
-    Copy-Item -LiteralPath $Dll -Destination $CachedDll -Force
-    $CopiedHash = (Get-FileHash -LiteralPath $CachedDll -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($CopiedHash -ne $Hash) { throw "Native cache verification failed at $CachedDll" }
-    Write-Host "Native DLL cached and verified: $CachedDll" -ForegroundColor Green
-}
-
-New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-$Plugin = Get-Content -LiteralPath $PluginTemplate -Raw
-$Plugin = $Plugin.Replace('__NATIVE_SHA256__', $Hash)
-$PluginOutput = Join-Path $Dist 'stereo-stage.js'
-$Utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
-[System.IO.File]::WriteAllText($PluginOutput, $Plugin, $Utf8NoBom)
-Set-Content -LiteralPath (Join-Path $Dist 'stereo-stage.sha256') -Value $Hash -Encoding ASCII
-
-Write-Host ''
-Write-Host 'Build completed.' -ForegroundColor Green
-Write-Host "Sunbird plugin:    $PluginOutput"
-Write-Host ''
-Write-Host 'Next: fully close Phoenix, then in Settings > Sunbird > Plugins choose Install from file and select dist\stereo-stage.js.' -ForegroundColor Yellow
-Write-Host 'Enable StereoStage and accept its native-code permission prompt.' -ForegroundColor Yellow
-Write-Host 'This build exports sunbird_native_early. Leave StereoStage enabled and fully restart Phoenix once so it can observe DME and WASAPI initialization during startup.' -ForegroundColor Yellow
-Write-Host "StereoStage 0.8.3 defaults to the established four-stage Diffuse all-pass algorithm; Classic 7 ms delay remains available as a fallback. Force 2-channel is requested by Phoenix's high-level encoder wrapper; the low-level Opus constructor preserves its caller's channel count. Pseudo-stereo only processes a verified native stereo PCM layout. The original WASAPI capture format is preserved and no WASAPI Initialize format substitution is attempted. Opus SET return codes, encoder GET readbacks, cache statistics, local payload bitrate, packet-size distribution and input-level telemetry are included in native status. The displayed payload rate is not network bitrate." -ForegroundColor Yellow
-Write-Host "The DLL was copied to the detected Phoenix runtime home(s). If Phoenix uses a different home, rerun with -SunbirdHome pointing to the folder containing plugins and native." -ForegroundColor Yellow
-) {
+            if ($SelectedLeaf -match '^phoenix-\d+(\.\d+){1,3}$') {
                 $PossibleRoot = Split-Path -Path $SelectedDir -Parent
                 if (Test-Path -LiteralPath (Join-Path $PossibleRoot 'Update.exe') -PathType Leaf) {
                     $ChannelRoot = $PossibleRoot
@@ -147,35 +119,7 @@ Write-Host "The DLL was copied to the detected Phoenix runtime home(s). If Phoen
     # Include other Discord channel data folders without assuming their
     # names are limited to the four standard install channels.
     Get-ChildItem -LiteralPath $Local -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^Discord.*-PhoenixData
-foreach ($RuntimeHome in $Homes) {
-    $NativeCache = Join-Path $RuntimeHome 'native'
-    New-Item -ItemType Directory -Force -Path $NativeCache | Out-Null
-    $CachedDll = Join-Path $NativeCache ("{0}.dll" -f $Hash)
-    Copy-Item -LiteralPath $Dll -Destination $CachedDll -Force
-    $CopiedHash = (Get-FileHash -LiteralPath $CachedDll -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($CopiedHash -ne $Hash) { throw "Native cache verification failed at $CachedDll" }
-    Write-Host "Native DLL cached and verified: $CachedDll" -ForegroundColor Green
-}
-
-New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-$Plugin = Get-Content -LiteralPath $PluginTemplate -Raw
-$Plugin = $Plugin.Replace('__NATIVE_SHA256__', $Hash)
-$PluginOutput = Join-Path $Dist 'stereo-stage.js'
-$Utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
-[System.IO.File]::WriteAllText($PluginOutput, $Plugin, $Utf8NoBom)
-Set-Content -LiteralPath (Join-Path $Dist 'stereo-stage.sha256') -Value $Hash -Encoding ASCII
-
-Write-Host ''
-Write-Host 'Build completed.' -ForegroundColor Green
-Write-Host "Sunbird plugin:    $PluginOutput"
-Write-Host ''
-Write-Host 'Next: fully close Phoenix, then in Settings > Sunbird > Plugins choose Install from file and select dist\stereo-stage.js.' -ForegroundColor Yellow
-Write-Host 'Enable StereoStage and accept its native-code permission prompt.' -ForegroundColor Yellow
-Write-Host 'This build exports sunbird_native_early. Leave StereoStage enabled and fully restart Phoenix once so it can observe DME and WASAPI initialization during startup.' -ForegroundColor Yellow
-Write-Host "StereoStage 0.8.3 defaults to the established four-stage Diffuse all-pass algorithm; Classic 7 ms delay remains available as a fallback. Force 2-channel is requested by Phoenix's high-level encoder wrapper; the low-level Opus constructor preserves its caller's channel count. Pseudo-stereo only processes a verified native stereo PCM layout. The original WASAPI capture format is preserved and no WASAPI Initialize format substitution is attempted. Opus SET return codes, encoder GET readbacks, cache statistics, local payload bitrate, packet-size distribution and input-level telemetry are included in native status. The displayed payload rate is not network bitrate." -ForegroundColor Yellow
-Write-Host "The DLL was copied to the detected Phoenix runtime home(s). If Phoenix uses a different home, rerun with -SunbirdHome pointing to the folder containing plugins and native." -ForegroundColor Yellow
- } |
+        Where-Object { $_.Name -match '^Discord.*-PhoenixData$' } |
         ForEach-Object { $Candidates += Join-Path $_.FullName 'sunbird' }
 
     $Homes = @(
