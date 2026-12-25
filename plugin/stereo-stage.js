@@ -174,7 +174,18 @@ async function ensureNative() {
   if (!/^[0-9a-f]{64}$/i.test(STEREOSTAGE_NATIVE_SHA256) || STEREOSTAGE_NATIVE_SHA256.includes("__")) {
     throw new Error("The native DLL hash has not been generated. Run scripts/Build-StereoStage.ps1 first, then install the generated dist/stereo-stage.js file.");
   }
-  nativeLibraryId = await phoenix.native.load(STEREOSTAGE_NATIVE_URL, STEREOSTAGE_NATIVE_SHA256);
+  try {
+    nativeLibraryId = await phoenix.native.load(STEREOSTAGE_NATIVE_URL, STEREOSTAGE_NATIVE_SHA256);
+  } catch (error) {
+    const detail = String(error);
+    throw new Error(
+      "Sunbird could not find a matching StereoStage DLL in its native cache. " +
+      "It expects <Sunbird home>\\native\\" + STEREOSTAGE_NATIVE_SHA256 + ".dll. " +
+      "Re-run scripts/Build-StereoStage.ps1 so it copies the DLL into the active runtime home; " +
+      "for a custom home, pass -SunbirdHome with the folder containing plugins and native. " +
+      "The .invalid URL is only a cache-miss fallback. Loader error: " + detail
+    );
+  }
   logStatus("StereoStage 0.8.3 loaded. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
   return nativeLibraryId;
 }
