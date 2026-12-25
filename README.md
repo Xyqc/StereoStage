@@ -97,10 +97,10 @@ For a mono microphone, a conservative voice starting point from the current rece
 
 - `initializeStereoRewriteAttempts`: number of guarded rewrite attempts.
 - `initializeStereoSupportHresult`: historical diagnostic field; no format-support rewrite query is made in the current 0.8.3 source.
-- `initializeStereoRewriteApplied`: expected to remain `0` in 0.7.9 because WASAPI format substitution is disabled.
+- `initializeStereoRewriteApplied`: expected to remain `0` in 0.8.3 because WASAPI format substitution is disabled.
 - `initializeOriginalChannels`: original Phoenix request; normally `1` for the mono-origin test setup.
-- `initializeSubmittedChannels`: remains the original Phoenix-requested channel count in 0.7.9.
-- `capturePacketChannels`: reports the actual capture packet channel count; mono-origin capture remains mono in 0.7.9.
+- `initializeSubmittedChannels`: remains the original Phoenix-requested channel count in 0.8.3.
+- `capturePacketChannels`: reports the actual capture packet channel count; mono-origin capture remains mono in 0.8.3.
 - `capturePackets` / `stereoCapturePackets`: observed capture activity.
 - `captureSilentPackets`: target capture packets marked silent by WASAPI.
 - `captureDiscontinuityPackets`: target capture packets flagged as discontinuous (Windows reports a packet not correlated with the previous device position).
