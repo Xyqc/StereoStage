@@ -786,6 +786,7 @@ fn reset_opus_ctl_stats() {
 }
 
 fn opus_ctl_status_json() -> String {
+    let _apply_guard = OPUS_CTL_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let requested = &OPUS_CTL_LAST_REQUESTED;
     let values = &OPUS_CTL_LAST_READBACK;
     format!(
