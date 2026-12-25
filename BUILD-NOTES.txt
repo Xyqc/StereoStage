@@ -1,60 +1,42 @@
-StereoStage 0.8.3 — Diffuse-default release candidate
-=====================================================
+StereoStage 0.8.4 — adaptive Opus controls (draft PR)
+====================================================
 
 Status
 ------
 
-Version 0.8.2 was built and runtime-validated by the maintainer on Windows /
-Discord Phoenix 2.0.101989. The supplied runtime telemetry confirmed two
-48 kHz stereo Opus encoders, stereo TOC on observed packets, active pseudo-
-stereo processing, successful Opus SET/GET readbacks, and zero encode errors.
-The four-slot per-thread DSP cache retained encoder state without evictions or
-filter resets during the reported Classic and Diffuse sessions. The original
-WASAPI microphone capture remained 48 kHz mono PCM16, and format rewriting
-remained disabled.
+The merged 0.8.3 main branch selects the established four-stage Diffuse
+all-pass algorithm by default and retains Classic 7 ms delay as fallback.
 
-Version 0.8.3 selects the existing four-stage Diffuse all-pass algorithm
-(algorithm 1) by default and keeps Classic 7 ms delay (algorithm 0) as a
-user-selectable fallback. The DSP algorithms, coefficients, Opus/WASAPI hook
-paths, per-encoder cache, Opus controls and mono capture handling are unchanged.
+This 0.8.4 feature branch proposes:
+- Automatic maximum-bandwidth policy (default): set OPUS_SET_BANDWIDTH to
+  OPUS_AUTO and OPUS_SET_MAX_BANDWIDTH to FULLBAND. This lets Opus reduce the
+  actual bandpass when the selected bitrate cannot support fullband. Fixed
+  fullband is retained as a compatibility option.
+- Optional in-band FEC (off by default), with FEC mode selected using the
+  existing Music/Voice signal hint: mode 2 for Music and mode 1 for Voice.
+- Expected packet-loss percentage (0–100), a tuning hint rather than a
+  measurement of current network loss.
+- Live bitrate, complexity, bandwidth, FEC and packet-loss updates. The native
+  module assigns a config revision; each existing encoder applies changed
+  controls on its own encode thread immediately before the next frame.
+- Expanded Opus CTL readback telemetry and masks, plus three added unit tests.
 
-0.8.3 changes:
-- Make Diffuse the default in the plugin setting, outgoing config-payload
-  fallback and native initial/config-parser fallback.
-- Relabel Classic as the fallback and Diffuse as the recommended default.
-- Update native, plugin and documentation version strings to 0.8.3.
-- Retain the build script's Cargo test-before-release-build gate.
-- Do not include the transient-guarded Diffuse prototype from PR #10. That
-  experiment had static and simulated impulse checks only, with no Windows
-  build, live runtime validation or controlled listening comparison.
-- Expected Rust suite: sixteen tests. The 0.8.3 Windows build and Cargo output
-  have not been supplied; run the build before installing this release.
+FEC is limited to Opus's LPC/SILK layer. Mode 1 may allow the encoder to switch
+to SILK to make FEC available; mode 2 is the less disruptive choice for Music
+but does not necessarily switch to SILK. The receiver must request FEC decoding
+to use the redundancy. FEC is not guaranteed for CELT-coded stereo music.
 
-Algorithm selection
--------------------
+Intentionally excluded:
+- No RAW WASAPI mode, no IAudioClient2 SetClientProperties modification, no
+  Windows system-processing/noise-suppression bypass, and no Equalizer APO or
+  RNNoise bypass. The observer continues to read client properties without
+  changing them.
+- No WASAPI Initialize format substitution, capture-format rewrite, mono
+  packet processing or WASAPI code changes.
 
-Diffuse is selected as the project default because its four-stage all-pass
-side path avoids relying on a single discrete 7 ms delay. This is a design
-choice based on the established implementation and runtime evidence, not a
-claim of subjective superiority for every voice or receiver setup. Classic
-remains available as a simpler fallback if Diffuse sounds smeared, phasey or
-unnatural.
-
-Saved plugin preferences may keep the user's previous Classic selection.
-After installing 0.8.3, open the Mono-to-stereo algorithm setting and choose
-Diffuse once if the old saved value is still selected.
-
-0.8.2 changes retained:
-- A bounded four-slot LRU cache per encode thread stores independent Classic
-  delay or Diffuse all-pass histories and scratch buffers for interleaved
-  Opus encoders.
-- Cache entries are keyed by encoder address plus a registration generation,
-  preventing pointer reuse from inheriting an old stream's filter history.
-- Cache telemetry reports hits, misses, LRU evictions, algorithm switches and
-  non-finite-input resets. The normal two-encoder path should have no evictions.
-- The cache is thread-local; histories are not transferred if Phoenix migrates
-  an encoder between threads.
-- The build script runs Cargo tests before the optimized release build.
+Version 0.8.4 has not yet been compiled or tested on Windows. Expected Rust
+suite: 19 tests. The PR must remain draft until the local MSVC build, tests
+and Phoenix smoke test are complete. Nothing from this branch is merged.
 
 
 0.7.9 runtime smoke check (Windows)
