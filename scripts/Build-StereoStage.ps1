@@ -39,30 +39,98 @@ if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCOD
 $Dll = Join-Path $ProjectRoot ("native\target\{0}\release\stereo_stage_native.dll" -f $Target)
 if (-not (Test-Path $Dll)) { throw "Expected native DLL not found: $Dll" }
 $Hash = (Get-FileHash -LiteralPath $Dll -Algorithm SHA256).Hash.ToLowerInvariant()
-# phoenix.native.load reads from the runtime's state.home\native directory, not
-# from the Sunbird launcher installation directory (%LOCALAPPDATA%\Sunbird).
-# On Windows Phoenix builds this is normally <Discord data/install root>\sunbird.
+# phoenix.native.load reads exactly:
+#   <state.home>\native\<sha256>.dll
+# Its state.home is not %LOCALAPPDATA%\Sunbird (the launcher install folder).
+# Official installs use %LOCALAPPDATA%\DiscordPhoenix\sunbird. Channel installs
+# use either <channel>\phoenix\sunbird or, on newer builds,
+# <channel>-PhoenixData\sunbird. PHOENIX_HOME overrides the computed location.
 $Homes = @()
 if ($SunbirdHome) {
     if (-not (Test-Path -LiteralPath $SunbirdHome -PathType Container)) {
         throw "The specified Sunbird runtime home does not exist: $SunbirdHome"
     }
     $Homes = @((Resolve-Path -LiteralPath $SunbirdHome).Path)
-} else {
+}
+elseif ($env:PHOENIX_HOME) {
+    $OverrideHome = [Environment]::ExpandEnvironmentVariables($env:PHOENIX_HOME)
+    if (-not (Test-Path -LiteralPath $OverrideHome -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $OverrideHome | Out-Null
+    }
+    $Homes = @((Resolve-Path -LiteralPath $OverrideHome).Path)
+}
+else {
     $Local = $env:LOCALAPPDATA
-    $Roots = @()
-    if (Test-Path -LiteralPath $Local) {
-        $Roots += Get-ChildItem -LiteralPath $Local -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match '^Discord($|[- ])|^Discord-PhoenixData' } |
-            ForEach-Object { $_.FullName }
+    if (-not $Local -or -not (Test-Path -LiteralPath $Local -PathType Container)) {
+        throw 'LOCALAPPDATA is not available. Pass -SunbirdHome with the exact folder containing Sunbird plugins and native subfolders.'
     }
-    $Candidates = foreach ($root in $Roots) {
-        Join-Path $root 'phoenix\sunbird'
-        Join-Path $root 'sunbird'
+
+    $Candidates = @()
+
+    # The official Phoenix installer keeps its data in this separate folder.
+    $Candidates += Join-Path $Local 'DiscordPhoenix\sunbird'
+
+    # Stable, PTB, Canary and Development channel installs. Newer Phoenix
+    # builds may have moved the data folder beside the install root.
+    foreach ($Channel in @('Discord', 'DiscordPTB', 'DiscordCanary', 'DiscordDevelopment')) {
+        $ChannelRoot = Join-Path $Local $Channel
+        $Candidates += Join-Path $ChannelRoot 'phoenix\sunbird'
+        $Candidates += Join-Path $Local ("{0}-PhoenixData\sunbird" -f $Channel)
     }
-    $Homes = @($Candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -Unique)
+
+    # Honour the install selected by the launcher, including custom paths.
+    $SelectedInstallDirs = @()
+    if ($env:SUNBIRD_DISCORD) {
+        $SelectedInstallDirs += $env:SUNBIRD_DISCORD
+    }
+    $SavedSelection = Join-Path $Local 'Sunbird\discord.txt'
+    if (Test-Path -LiteralPath $SavedSelection -PathType Leaf) {
+        $SavedDir = (Get-Content -LiteralPath $SavedSelection -Raw).Trim()
+        if ($SavedDir) { $SelectedInstallDirs += $SavedDir }
+    }
+
+    foreach ($SelectedDir in ($SelectedInstallDirs | Select-Object -Unique)) {
+        $SelectedDir = [Environment]::ExpandEnvironmentVariables($SelectedDir.Trim('"'))
+        if (-not (Test-Path -LiteralPath $SelectedDir -PathType Container)) { continue }
+
+        $ChannelRoot = $null
+        if (Test-Path -LiteralPath (Join-Path $SelectedDir 'Update.exe') -PathType Leaf) {
+            $ChannelRoot = $SelectedDir
+        }
+        else {
+            $SelectedLeaf = Split-Path -Path $SelectedDir -Leaf
+            if ($SelectedLeaf -match '^phoenix-\d+(\.\d+){1,3}$') {
+                $PossibleRoot = Split-Path -Path $SelectedDir -Parent
+                if (Test-Path -LiteralPath (Join-Path $PossibleRoot 'Update.exe') -PathType Leaf) {
+                    $ChannelRoot = $PossibleRoot
+                }
+            }
+        }
+
+        if ($ChannelRoot) {
+            $Candidates += Join-Path $ChannelRoot 'phoenix\sunbird'
+            $ChannelParent = Split-Path -Path $ChannelRoot -Parent
+            $ChannelName = Split-Path -Path $ChannelRoot -Leaf
+            $MovedData = Join-Path $ChannelParent ("{0}-PhoenixData\sunbird" -f $ChannelName)
+            $Candidates += $MovedData
+        }
+    }
+
+    # Include other Discord channel data folders without assuming their
+    # names are limited to the four standard install channels.
+    Get-ChildItem -LiteralPath $Local -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^Discord.*-PhoenixData$' } |
+        ForEach-Object { $Candidates += Join-Path $_.FullName 'sunbird' }
+
+    $Homes = @(
+        $Candidates |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Container } |
+            ForEach-Object { (Resolve-Path -LiteralPath $_).Path } |
+            Select-Object -Unique
+    )
+
     if ($Homes.Count -eq 0) {
-        throw 'Could not locate the active Phoenix Sunbird runtime home. Re-run with -SunbirdHome set to the folder that contains the plugins and native subfolders (for example, %LOCALAPPDATA%\Discord\phoenix\sunbird). Do NOT use %LOCALAPPDATA%\Sunbird; that is the launcher install folder.'
+        throw 'Could not locate an existing Phoenix Sunbird runtime home. The builder checked %LOCALAPPDATA%\DiscordPhoenix\sunbird, channel Phoenix data folders, and the launcher-selected install. Re-run with -SunbirdHome set to the exact folder containing the plugins and native subfolders. Do not use %LOCALAPPDATA%\Sunbird; that is the launcher installation folder.'
     }
 }
 foreach ($RuntimeHome in $Homes) {
