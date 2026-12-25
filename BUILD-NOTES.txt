@@ -1,43 +1,54 @@
-StereoStage 0.8.4 — adaptive Opus controls (draft PR)
-====================================================
+StereoStage 0.8.4 — adaptive Opus controls (validated release)
+============================================================
 
 Status
 ------
 
-The merged 0.8.3 main branch selects the established four-stage Diffuse
-all-pass algorithm by default and retains Classic 7 ms delay as fallback.
+Version 0.8.4 is the current release. It carries forward the 0.8.3
+four-stage Diffuse default and Classic 7 ms fallback, and adds adaptive
+maximum-bandwidth selection, optional FEC, expected packet-loss tuning and
+live Opus control updates.
 
-This 0.8.4 feature branch proposes:
-- Automatic maximum-bandwidth policy (default): set OPUS_SET_BANDWIDTH to
-  OPUS_AUTO and OPUS_SET_MAX_BANDWIDTH to FULLBAND. This lets Opus reduce the
-  actual bandpass when the selected bitrate cannot support fullband. Fixed
-  fullband is retained as a compatibility option.
-- Optional in-band FEC (off by default), with FEC mode selected using the
-  existing Music/Voice signal hint: mode 2 for Music and mode 1 for Voice.
-- Expected packet-loss percentage (0–100), a tuning hint rather than a
-  measurement of current network loss.
-- Live bitrate, complexity, bandwidth, FEC and packet-loss updates. The native
-  module assigns a config revision; each existing encoder applies changed
-  controls on its own encode thread immediately before the next frame.
-- Expanded Opus CTL readback telemetry and masks, plus three added unit tests.
+Maintainer-reported Windows validation
+--------------------------------------
 
-FEC is limited to Opus's LPC/SILK layer. Mode 1 may allow the encoder to switch
-to SILK to make FEC available; mode 2 is the less disruptive choice for Music
-but does not necessarily switch to SILK. The receiver must request FEC decoding
-to use the redundancy. FEC is not guaranteed for CELT-coded stereo music.
+- Windows x64 native build completed and all Cargo tests passed.
+- Phoenix 0.8.4 runtime loaded successfully. The codec-selection, Opus create
+  and Opus float-encode hooks were ready; one active 48 kHz stereo encoder was
+  observed.
+- Initial Opus control application completed with 10 SET calls and 11 GET
+  readbacks. The success mask was 2047, the requested/readback match mask was
+  511, and no SET or GET failures were reported.
+- Live bitrate change from 512,000 to 256,000 bit/s was applied to the active
+  encoder without reconnecting. Runtime status showed 9 live applications,
+  100 aggregate SET calls and 110 GET calls, with zero failures. The final
+  Opus bitrate readback was 256,000 bit/s.
+- The observed session returned 6,291 Opus packets, all with stereo TOC bits.
+  2,145 packets had distinct L/R encoder input; there were no encode errors.
+- The four-slot DSP cache had no evictions or resets in the reported run.
+- Original WASAPI capture remained mono PCM16 at 48 kHz. All 15,613 observed
+  capture packets followed the mono passthrough path; capture-format rewrite,
+  capture DSP and RAW/system-processing bypass remained disabled.
+- Automatic bandwidth policy was selected with a fullband maximum cap.
+  FEC mode 2 was read back for the Music signal setting in the supplied run.
+  FEC is limited to the LPC/SILK layer and receiver-side decoding is required;
+  the setting does not guarantee FEC redundancy for CELT-coded stereo music.
 
-Intentionally excluded:
+The packet TOC and L/R metrics are local encoder-boundary evidence. They do
+not independently prove that channel differences survive the complete voice
+transport or are reproduced by a remote receiver. No GitHub Actions workflows
+or test recordings were added; the build and runtime validation were performed
+locally by the maintainer.
+
+Intentionally excluded
+----------------------
+
 - No RAW WASAPI mode, no IAudioClient2 SetClientProperties modification, no
   Windows system-processing/noise-suppression bypass, and no Equalizer APO or
   RNNoise bypass. The observer continues to read client properties without
   changing them.
 - No WASAPI Initialize format substitution, capture-format rewrite, mono
   packet processing or WASAPI code changes.
-
-Version 0.8.4 has not yet been compiled or tested on Windows. Expected Rust
-suite: 19 tests. The PR must remain draft until the local MSVC build, tests
-and Phoenix smoke test are complete. Nothing from this branch is merged.
-
 
 0.7.9 runtime smoke check (Windows)
 ------------------------------------
