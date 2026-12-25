@@ -491,7 +491,7 @@ fn update_config(raw: &str) -> String {
     wasapi::set_force_stereo_mode(ENABLED.load(Ordering::Relaxed) && FORCE_STEREO.load(Ordering::Relaxed));
     wasapi::set_processing_enabled(ENABLED.load(Ordering::Relaxed));
     OPUS_CONFIG_REVISION.fetch_add(1, Ordering::Release); // publish the complete snapshot
-    format!("Configuration stored. This diagnostic build preserves the original WASAPI microphone capture format even in Force 2-channel mode; stereo send is isolated to the Phoenix/Opus path. Mono-origin capture remains untouched. Mono-to-stereo algorithm {}: 0=Classic 7 ms delay fallback, 1=Diffuse all-pass default. Reconnect voice after changing channel mode. Equalizer APO settings are not changed.", STEREO_ALGORITHM.load(Ordering::Relaxed))
+    format!("Configuration stored. This diagnostic build preserves the original WASAPI microphone capture format even in Force 2-channel mode; stereo send is isolated to the Phoenix/Opus path. Mono-origin capture remains untouched. Mono-to-stereo algorithm {}: 0=Classic 7 ms delay fallback, 1=Diffuse all-pass default. Reconnect voice after changing channel mode. Opus codec-control changes apply before each encoder's next frame without reconnecting. Equalizer APO settings are not changed.", STEREO_ALGORITHM.load(Ordering::Relaxed))
 }
 
 fn register_encoder(encoder: *mut c_void, source_channels: i32, encoded_channels: i32) {
@@ -766,6 +766,7 @@ fn apply_pending_opus_settings(
 }
 
 fn reset_opus_ctl_stats() {
+    let _apply_guard = OPUS_CTL_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     OPUS_CTL_APPLY_CALLS.store(0, Ordering::Relaxed);
     OPUS_CTL_APPLY_SKIPPED.store(0, Ordering::Relaxed);
     OPUS_CTL_LIVE_APPLY_CALLS.store(0, Ordering::Relaxed);
@@ -903,6 +904,7 @@ pub extern "C" fn sunbird_native_unload() {
     for slot in &ENCODERS {
         slot.encoder.store(0, Ordering::Release);
         slot.channel_info.store(0, Ordering::Relaxed);
+        slot.opus_config_revision.store(0, Ordering::Relaxed);
     }
     *API.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -972,7 +974,7 @@ pub unsafe extern "C" fn stereostage_get_status(_arg: *const u8, _len: usize, re
     let phoenix_status = "{}".to_owned();
     let opus_ctl_status = opus_ctl_status_json();
     let status = format!(
-        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"opusDspStateCacheSlots\":{},\"opusDspStateCacheHits\":{},\"opusDspStateCacheMisses\":{},\"opusDspStateCacheEvictions\":{},\"opusDspAlgorithmResets\":{},\"opusDspNonfiniteResets\":{},\"forceStereoSetting\":{},\"pseudoStereoAlgorithm\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"0.8.3 preserves the original WASAPI capture format; Diffuse all-pass is the default mono-to-stereo algorithm and Classic 7 ms delay remains available as a fallback. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
+        "{{\"plugin\":\"StereoStage\",\"nativeVersion\":\"{}\",\"enabled\":{},\"opusCreateHook\":{},\"opusEncodeFloatHook\":{},\"opusEncodeInt16Hook\":false,\"opusDestroyHook\":false,\"module\":\"{}\",\"monoEncodersSeen\":{},\"stereoEncodersSeen\":{},\"forcedMonoToStereo\":0,\"pseudoStereoLayoutBypassCalls\":{},\"opusDspStateCacheSlots\":{},\"opusDspStateCacheHits\":{},\"opusDspStateCacheMisses\":{},\"opusDspStateCacheEvictions\":{},\"opusDspAlgorithmResets\":{},\"opusDspNonfiniteResets\":{},\"forceStereoSetting\":{},\"pseudoStereoAlgorithm\":{},\"dmeGetInterfaceHook\":{},\"dmeModule\":\"{}\",\"dmeGetInterfaceCalls\":{},\"dmeInterfaceSampleLimit\":{},\"dmeInterfaceSamples\":[{}],\"captureDeviceHook\":{},\"warning\":\"0.8.4 preserves the original WASAPI capture format and does not modify IAudioClient2 client properties or enable RAW processing. Diffuse all-pass is the default mono-to-stereo algorithm and Classic 7 ms delay remains available as a fallback. Force 2-channel is requested at the high-level Phoenix encoder wrapper; the low-level Opus constructor preserves its original channel count. Pseudo-stereo runs only for encoders registered with native stereo PCM layout. The phoenix status reports actual 48 kHz encoder channel arguments, encoded packet TOC stereo bits, and input L/R difference. Opus bitrate, complexity, bandwidth, FEC and packet-loss settings are applied on the encoder thread before its next frame. FEC is disabled by default and depends on the selected Opus coding layer and receiver decoder. TOC proof is local encoding evidence, not remote delivery confirmation. mono pseudo-stereo synthesis is applied only at the Opus encoder boundary when encoder input is mono-like.\",\"lastError\":\"{}\",\"wasapi\":{},\"phoenix\":{},\"opusCtl\":{}}}",
         env!("CARGO_PKG_VERSION"),
         cfg.enabled,
         CREATE_HOOKED.load(Ordering::Relaxed),
