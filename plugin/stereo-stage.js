@@ -1,5 +1,5 @@
 // @description Captures stereo audio on Windows and sends it to Discord through Sunbird.
-// @version 0.8.6
+// @version 0.8.7
 // @author Xyqc
 // @warning Unofficial Phoenix integration with version-sensitive native hooks. Force-stereo remains opt-in and preserves the original WASAPI capture format. Native-code approval is required.
 // @platform windows-x86_64
@@ -24,160 +24,182 @@ let lastStatus = "Native module has not been loaded.";
 let applyInFlight = false;
 let applyAgain = false;
 
+const AUDIO_SLIDER_SPECS = [
+ {key:"bitrate",title:"Opus bitrate (kbit/s)",description:"Applies to active voice encoders before the next frame. No reconnect is needed. Opus readbacks show the last-applied settings.",min:64,max:512,step:16,default:256},
+ {key:"complexity",title:"Opus complexity",description:"Takes effect on active voice encoders before the next frame. No reconnect needed. Opus readbacks show the current applied settings.",min:1,max:10,step:1,default:10},
+ {key:"packetLossPercent",title:"Expected packet loss (%)",description:"Sets the packet-loss rate Opus should prepare for (0–100%). Higher values may reduce quality on stable connections but improve resilience to packet loss. This setting doesn’t measure actual loss, so choose a value based on your call or network stats.",min:0,max:100,step:1,default:0},
+ {key:"gainDb",title:"Microphone gain (dB)",description:"Sets live PCM16 capture gain in dB. Applies only to stereo-origin audio; mono audio is unchanged.",min:-12,max:18,step:0.5,default:0},
+ {key:"stereoWidth",title:"Stereo width (%)",description:"Controls stereo width. If Phoenix turns the mic audio into dual-mono, StereoStage adds a side signal before Opus encoding, using Diffuse (default) or Classic 7 ms delay. This creates pseudo-stereo; it doesn’t restore the mic’s original stereo.",min:0,max:200,step:5,default:100},
+ {key:"balance",title:"Left / right balance",description:"Adjusts left/right balance in real time for stereo audio. Mono audio is unchanged.",min:-100,max:100,step:1,default:0},
+];
+
+// Capture the previous Settings-page slider values before replacing that schema.
+// The Settings page itself will contain no hosted GPUI sliders.
+const legacySliderSchema = {};
+for (const spec of AUDIO_SLIDER_SPECS) {
+ legacySliderSchema[spec.key] = {type:"number",title:spec.title,description:spec.description,min:spec.min,max:spec.max,step:spec.step,default:spec.default};
+}
+const legacySliderSettings = phoenix.settings.define(legacySliderSchema);
+
+function normalizeAudioSliderValue(spec,value) {
+ const parsed=Number(value);
+ const finite=Number.isFinite(parsed)?parsed:spec.default;
+ const clamped=Math.max(spec.min,Math.min(spec.max,finite));
+ const snapped=spec.min+Math.round((clamped-spec.min)/spec.step)*spec.step;
+ return Math.round(Math.max(spec.min,Math.min(spec.max,snapped))*1000000)/1000000;
+}
+const storedAudioSliderPrefs=phoenix.storage.get("audioSliderPrefs");
+const audioSliderPrefs={};
+for(const spec of AUDIO_SLIDER_SPECS) {
+ const saved=storedAudioSliderPrefs&&typeof storedAudioSliderPrefs==="object"?storedAudioSliderPrefs[spec.key]:undefined;
+ audioSliderPrefs[spec.key]=normalizeAudioSliderValue(spec,typeof saved==="undefined"?legacySliderSettings[spec.key]:saved);
+}
+phoenix.storage.set("audioSliderPrefs",audioSliderPrefs);
+
+let audioControlsPanel=null;
+let audioSliderCommitPending=false;
+let audioSliderCommitWorker=false;
+
 const settings = phoenix.settings.define({
-  enabled: {
-    type: "switch",
-    title: "Enable StereoStage",
-    description: "Enables Phoenix/WASAPI capture and Opus encoding. Mono audio stays unchanged. Stereo audio can use gain, balance, limiting, and subtle pseudo-stereo processing. Does not change Windows audio or Equalizer APO settings.",
-    default: false,
-    onChange: () => requestApply(),
-  },
-  outputMode: {
-    type: "select",
-    title: "Output channel mode",
-    description: "StereoStage keeps the microphone’s original WASAPI format. Force 2-channel mode requests stereo from Phoenix without changing the capture format. The Opus encoder keeps the channel count matched to the audio input. Status shows the encoder’s channel count, whether packets are marked stereo, and whether left and right audio differ. Mono microphone input still results in pseudo-stereo. Rejoin voice after changing this setting.",
-    options: [
-      { value: "preserve", label: "Preserve source channels" },
-      { value: "force-stereo", label: "Force 2-channel Opus + encoder-boundary pseudo-stereo" },
-    ],
-    default: "preserve",
-    onChange: () => requestApply(),
-  },
-  bitrate: {
-    type: "number",
-    title: "Opus bitrate (kbit/s)",
-    description: "Applies to active voice encoders before the next frame. No reconnect is needed. Opus readbacks show the last-applied settings.",
-    min: 64,
-    max: 512,
-    step: 16,
-    default: 256,
-    onChange: () => requestApply(),
-  },
-  complexity: {
-    type: "number",
-    title: "Opus complexity",
-    description: "Takes effect on active voice encoders before the next frame. No reconnect needed. Opus readbacks show the current applied settings.",
-    min: 1,
-    max: 10,
-    step: 1,
-    default: 10,
-    onChange: () => requestApply(),
-  },
-  bandwidthPolicy: {
-    type: "select",
-    title: "Opus bandwidth policy",
-    description: "Automatic is recommended. It allows fullband audio while letting Opus narrow the band when bitrate is limited. Fixed fullband keeps the old behavior and may reduce quality at lower bitrates.",
-    options: [
-      { value: "auto", label: "Automatic (up to fullband)" },
-      { value: "fixed-fullband", label: "Fixed fullband (legacy)" },
-    ],
-    default: "auto",
-    onChange: () => requestApply(),
-  },
-  inbandFec: {
-    type: "switch",
-    title: "Enable in-band FEC",
-    description: "Optional recovery for lost packets. Opus FEC works only with its SILK layer. In Music mode, StereoStage avoids forcing a switch to SILK; in Voice mode, it may switch to SILK when packet loss is expected to be high. The receiver must request FEC to use the recovery data. Off by default.",
-    default: false,
-    onChange: () => requestApply(),
-  },
-  packetLossPercent: {
-    type: "number",
-    title: "Expected packet loss (%)",
-    description: "Sets the packet-loss rate Opus should prepare for (0–100%). Higher values may reduce quality on stable connections but improve resilience to packet loss. This setting doesn’t measure actual loss, so choose a value based on your call or network stats.",
-    min: 0,
-    max: 100,
-    step: 1,
-    default: 0,
-    onChange: () => requestApply(),
-  },
-  musicSignal: {
-    type: "switch",
-    title: "Music signal mode",
-    description: "Applies before the next encoded frame and favors music-style coding. With FEC enabled, it uses a cautious mode that doesn’t force a switch to SILK. FEC effectiveness still depends on the codec layer and receiving decoder.",
-    default: true,
-    onChange: () => requestApply(),
-  },
-  gainDb: {
-    type: "number",
-    title: "Microphone gain (dB)",
-    description: "Sets live PCM16 capture gain in dB. Applies only to stereo-origin audio; mono audio is unchanged.",
-    min: -12,
-    max: 18,
-    step: 0.5,
-    default: 0,
-    onChange: () => requestApply(),
-  },
-  stereoWidth: {
-    type: "number",
-    title: "Stereo width (%)",
-    description: "Controls stereo width. If Phoenix turns the mic audio into dual-mono, StereoStage adds a side signal before Opus encoding, using Diffuse (default) or Classic 7 ms delay. This creates pseudo-stereo; it doesn’t restore the mic’s original stereo.",
-    min: 0,
-    max: 200,
-    step: 5,
-    default: 100,
-    onChange: () => requestApply(),
-  },
-  stereoAlgorithm: {
-    type: "select",
-    title: "Mono-to-stereo algorithm",
-    description: "Chooses how to create a side channel when stereo input is mono-like. Diffuse (recommended) uses a four-stage all-pass filter; Classic is a simpler 7 ms delay. Both keep bass centered. Genuine stereo passes through unchanged.",
-    options: [
-      { value: "classic", label: "Classic 7 ms delay (fallback)" },
-      { value: "diffuse", label: "Diffuse all-pass (recommended)" },
-    ],
-    default: "diffuse",
-    onChange: () => requestApply(),
-  },
-  balance: {
-    type: "number",
-    title: "Left / right balance",
-    description: "Adjusts left/right balance in real time for stereo audio. Mono audio is unchanged.",
-    min: -100,
-    max: 100,
-    step: 1,
-    default: 0,
-    onChange: () => requestApply(),
-  },
-  limiter: {
-    type: "switch",
-    title: "Soft peak limiter",
-    description: "Applies a soft-saturation limiter to stereo audio only. Mono audio is unchanged.",
-    default: true,
-    onChange: () => requestApply(),
-  },
-  refreshStatus: {
-    type: "button",
-    title: "Refresh native status",
-    onPress: () => refreshStatus(),
-  },
-  resetSessionStats: {
-    type: "button",
-    title: "Reset session statistics",
-    description: "Resets capture and Opus activity counters without changing audio settings or hooks. Use before reconnecting to start fresh measurements.",
-    onPress: () => resetSessionStats(),
-  },
-  showStatus: {
-    type: "notice",
-    title: "The plugin shows audio capture status, Opus settings, encoding stats, pseudo-stereo activity, and DSP cache health in the Sunbird Console.",
-  },
+ enabled:{
+  type:"switch",title:"Enable StereoStage",
+  description:"Enables Phoenix/WASAPI capture and Opus encoding. Mono audio stays unchanged. Stereo audio can use gain, balance, limiting, and subtle pseudo-stereo processing. Does not change Windows audio or Equalizer APO settings.",
+  default:false,onChange:()=>requestApply(),
+ },
+ outputMode:{
+  type:"select",title:"Output channel mode",
+  description:"StereoStage keeps the microphone’s original WASAPI format. Force 2-channel mode requests stereo from Phoenix without changing the capture format. The Opus encoder keeps the channel count matched to the audio input. Status shows the encoder’s channel count, whether packets are marked stereo, and whether left and right audio differ. Mono microphone input still results in pseudo-stereo. Rejoin voice after changing this setting.",
+  options:[{value:"preserve",label:"Preserve source channels"},{value:"force-stereo",label:"Force 2-channel Opus + encoder-boundary pseudo-stereo"}],
+  default:"preserve",onChange:()=>requestApply(),
+ },
+ bandwidthPolicy:{
+  type:"select",title:"Opus bandwidth policy",
+  description:"Automatic is recommended. It allows fullband audio while letting Opus narrow the band when bitrate is limited. Fixed fullband keeps the old behavior and may reduce quality at lower bitrates.",
+  options:[{value:"auto",label:"Automatic (up to fullband)"},{value:"fixed-fullband",label:"Fixed fullband (legacy)"}],
+  default:"auto",onChange:()=>requestApply(),
+ },
+ inbandFec:{
+  type:"switch",title:"Enable in-band FEC",
+  description:"Optional recovery for lost packets. Opus FEC works only with its SILK layer. In Music mode, StereoStage avoids forcing a switch to SILK; in Voice mode, it may switch to SILK when packet loss is expected to be high. The receiver must request FEC to use the recovery data. Off by default.",
+  default:false,onChange:()=>requestApply(),
+ },
+ musicSignal:{
+  type:"switch",title:"Music signal mode",
+  description:"Applies before the next encoded frame and favors music-style coding. With FEC enabled, it uses a cautious mode that doesn’t force a switch to SILK. FEC effectiveness still depends on the codec layer and receiving decoder.",
+  default:true,onChange:()=>requestApply(),
+ },
+ stereoAlgorithm:{
+  type:"select",title:"Mono-to-stereo algorithm",
+  description:"Chooses how to create a side channel when stereo input is mono-like. Diffuse (recommended) uses a four-stage all-pass filter; Classic is a simpler 7 ms delay. Both keep bass centered. Genuine stereo passes through unchanged.",
+  options:[{value:"classic",label:"Classic 7 ms delay (fallback)"},{value:"diffuse",label:"Diffuse all-pass (recommended)"}],
+  default:"diffuse",onChange:()=>requestApply(),
+ },
+ limiter:{
+  type:"switch",title:"Soft peak limiter",
+  description:"Applies a soft-saturation limiter to stereo audio only. Mono audio is unchanged.",
+  default:true,onChange:()=>requestApply(),
+ },
+ openAudioControls:{
+  type:"button",title:"Open audio controls",
+  description:"Opens the six original StereoStage sliders in the audio-controls panel.",
+  onPress:()=>openAudioControls(),
+ },
+ refreshStatus:{type:"button",title:"Refresh native status",onPress:()=>refreshStatus()},
+ resetSessionStats:{
+  type:"button",title:"Reset session statistics",
+  description:"Resets capture and Opus activity counters without changing audio settings or hooks. Use before reconnecting to start fresh measurements.",
+  onPress:()=>resetSessionStats(),
+ },
+ showStatus:{
+  type:"notice",
+  title:"The plugin shows audio capture status, Opus settings, encoding stats, pseudo-stereo activity, and DSP cache health in the Sunbird Console.",
+ },
 });
+
+function formatAudioSliderReadout(spec,value) {
+ switch(spec.key) {
+  case "bitrate":return value+" kbit/s";
+  case "complexity":return String(value);
+  case "packetLossPercent":return value+"%";
+  case "gainDb":return (value>0?"+":"")+value+" dB";
+  case "stereoWidth":return value+"%";
+  case "balance":return value===0?"Center":Math.abs(value)+(value<0?"% left":"% right");
+  default:return String(value);
+ }
+}
+function audioControlsSections() {
+ const sections=[];
+ for(const spec of AUDIO_SLIDER_SPECS) {
+  sections.push({type:"text",title:spec.title,text:spec.description});
+  sections.push({
+   type:"slider",min:spec.min,max:spec.max,step:spec.step,value:audioSliderPrefs[spec.key],
+   readout:formatAudioSliderReadout(spec,audioSliderPrefs[spec.key]),
+   onSlide:value=>updateAudioSlider(spec.key,value),
+  });
+ }
+ return sections;
+}
+function audioControlsOptions() {
+ return {title:"StereoStage Audio Controls",width:460,maxHeight:680,drag:"header",minimizable:true,closable:true,sections:audioControlsSections()};
+}
+function openAudioControls() {
+ try {
+  const options=audioControlsOptions();
+  if(audioControlsPanel) {
+   if(audioControlsPanel.update(options)) {
+    audioControlsPanel.minimize(false);
+    return;
+   }
+   audioControlsPanel=null;
+  }
+  audioControlsPanel=phoenix.ui.showFloatingPanel(options);
+  logStatus("StereoStage audio controls opened.");
+ } catch(error) {
+  logStatus("Could not open audio controls: "+String(error));
+ }
+}
+function scheduleAudioSliderCommit() {
+ audioSliderCommitPending=true;
+ if(audioSliderCommitWorker)return;
+ audioSliderCommitWorker=true;
+ (async()=>{
+  while(true) {
+   audioSliderCommitPending=false;
+   await phoenix.sleep(180);
+   if(audioSliderCommitPending)continue;
+   phoenix.storage.set("audioSliderPrefs",audioSliderPrefs);
+   await requestApply();
+   if(!audioSliderCommitPending)break;
+  }
+  audioSliderCommitWorker=false;
+ })().catch(error=>{
+  audioSliderCommitWorker=false;
+  logStatus("Audio slider update failed: "+String(error));
+ });
+}
+function updateAudioSlider(key,value) {
+ const spec=AUDIO_SLIDER_SPECS.find(item=>item.key===key);
+ if(!spec)return;
+ audioSliderPrefs[key]=normalizeAudioSliderValue(spec,value);
+ if(audioControlsPanel&&!audioControlsPanel.update(audioControlsOptions()))audioControlsPanel=null;
+ scheduleAudioSliderCommit();
+}
 
 function configPayload() {
   const fields = [
     settings.enabled ? "1" : "0",
     settings.outputMode === "force-stereo" ? "1" : "0",
-    String(Number(settings.gainDb) || 0),
-    String(Number.isFinite(Number(settings.stereoWidth)) ? Number(settings.stereoWidth) : 100),
-    String(Number(settings.balance) || 0),
+    String(audioSliderPrefs.gainDb),
+    String(audioSliderPrefs.stereoWidth),
+    String(audioSliderPrefs.balance),
     settings.limiter ? "1" : "0",
-    String(Math.round((Number(settings.bitrate) || 256) * 1000)),
-    String(Math.round(Number(settings.complexity) || 10)),
+    String(Math.round(audioSliderPrefs.bitrate * 1000)),
+    String(Math.round(audioSliderPrefs.complexity)),
     settings.musicSignal ? "1" : "0",
     settings.stereoAlgorithm === "classic" ? "0" : "1",
     settings.bandwidthPolicy === "fixed-fullband" ? "1" : "0",
     settings.inbandFec ? "1" : "0",
-    String(Math.max(0, Math.min(100, Math.round(Number(settings.packetLossPercent) || 0)))),
+    String(Math.round(audioSliderPrefs.packetLossPercent)),
   ];
   return fields.join("|");
 }
@@ -217,7 +239,7 @@ async function ensureNative() {
       "The .invalid URL is only a cache-miss fallback. Loader error: " + detail
     );
   }
-  logStatus("StereoStage plugin 0.8.6 loaded with native core 0.8.4. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
+  logStatus("StereoStage plugin 0.8.7 loaded with native core 0.8.4. Audio controls use Sunbird custom track sliders; the native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures.");
   return nativeLibraryId;
 }
 
@@ -274,6 +296,11 @@ async function refreshStatus() {
 
 if (settings.enabled) requestApply();
 phoenix.onUnload(() => {
+  try { phoenix.storage.set("audioSliderPrefs", audioSliderPrefs); } catch (_) {}
+  if (audioControlsPanel) {
+    try { audioControlsPanel.close(); } catch (_) {}
+    audioControlsPanel = null;
+  }
   // Sunbird removes this plugin's native hooks when the native library unloads.
   nativeLibraryId = null;
 });
