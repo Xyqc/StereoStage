@@ -12,7 +12,7 @@ Built for Sunbird, it combines a simple settings panel with a native Rust audio 
 - **Tune the codec live:** change bitrate, complexity, bandwidth, FEC and packet-loss settings while connected.
 - **Keep your audio chain:** preserve the original WASAPI capture format and Windows audio processing. StereoStage does not switch the microphone to RAW mode or bypass Equalizer APO/RNNoise.
 
-> **Version 0.8.5** is the current plugin release (native core remains 0.8.4). It replaces range-slider settings with bounded numeric input fields to avoid a known class of multi-slider settings-page crashes on unsupported Phoenix builds. All values retain their original limits and increments. The 0.8.4 native core remains unchanged and retains its reported successful Windows x64 build, passing Cargo tests, Phoenix/Opus runtime checks and live bitrate update from 512,000 to 256,000 bit/s.
+> **Version 0.8.4** is the current release. It adds automatic maximum-bandwidth selection, optional in-band FEC and expected packet-loss tuning, plus per-encoder live Opus control updates before the next encoded frame. The maintainer has reported a successful Windows x64 build, passing Cargo tests, successful Phoenix runtime hooks and Opus SET/GET readbacks, and a live bitrate change from 512,000 to 256,000 bit/s on the active encoder. Runtime checks confirmed zero Opus control failures, all observed packets carrying stereo TOC bits, and the original mono 48 kHz WASAPI capture format with mono packet passthrough unchanged. No RAW/system-processing bypass or IAudioClient2 property modification is included. FEC is optional and remains off by default; its benefit depends on the active Opus coding layer and receiver decoder.
 
 ---
 
@@ -110,10 +110,6 @@ Start at 100% width. More width can sound hollow, phasey or artificial, so incre
 
 For the cleanest comparison, record a short sample on a separate receiving client and compare it with StereoStage disabled. A stereo-labelled WAV alone is not proof of useful stereo separation.
 
-## Plugin settings compatibility
-
-The settings page uses plain numeric input fields for bitrate, complexity, expected packet loss, gain, stereo width and balance. StereoStage clamps and snaps each value to the same limits and increments as before when building its native configuration. This avoids rendering several range sliders at once, a pattern associated with settings-page crashes on unsupported Phoenix builds. The native audio core is unchanged in plugin version 0.8.5.
-
 ## Opus controls
 
 All of these settings are exposed in the plugin UI:
@@ -163,7 +159,7 @@ No GitHub Actions workflows or test recordings are included.
 
 - StereoStage is an unofficial integration. It is not affiliated with, endorsed by or supported by Discord.
 - Phoenix hooks depend on internal implementation details and structural signatures. A Phoenix update can change those internals; successful signature matching alone does not guarantee ABI compatibility.
-- Use the Discord Phoenix build marked supported by your installed Sunbird release. Sunbird's maintainers have documented a Windows settings-page crash with multiple slider controls on an unsupported Phoenix build; the 0.8.5 plugin uses numeric fields instead, but no plugin-level workaround can make an unsupported Phoenix build safe. See [Sunbird issue #1101](https://github.com/sunbird-tools/sunbird/issues/1101) and the [official Windows install guidance](https://sunbird.tools/).
+- Use the Discord Phoenix build marked supported by your installed Sunbird release. Sunbird maintainers documented a Windows settings-page crash with multiple sliders on unsupported Phoenix `2.0.102170` (Sunbird issue [#1101](https://github.com/sunbird-tools/sunbird/issues/1101)). StereoStage retains its original sliders; this is a host compatibility issue, not a reason to remove the plugin's range controls. To choose Sunbird's supported Windows build, close Phoenix and run `%LOCALAPPDATA%\\Sunbird\\sunbird.exe --install-discord`, then select the recommended build. See the [official Windows install guidance](https://sunbird.tools/).
 - Pseudo-stereo is synthetic. It cannot recover independent left/right microphone signals that were not captured.
 - The earlier WASAPI mono-to-stereo `Initialize` format substitution caused pitch/distortion problems and remains disabled. The original microphone capture format is preserved.
 - No RAW WASAPI mode is implemented. StereoStage does not modify `IAudioClient2::SetClientProperties`, disable Windows system processing, or bypass Equalizer APO/RNNoise.
@@ -210,8 +206,7 @@ Before sharing diagnostics, redact endpoint GUIDs, local usernames, private logs
 ## Project details
 
 - Repository: https://github.com/Xyqc/StereoStage
-- Current plugin release: 0.8.5
-- Native core: 0.8.4
+- Current release: 0.8.4
 - Platform: Windows x64
 - Integration: Discord Phoenix + Sunbird
 - Native module: Rust
