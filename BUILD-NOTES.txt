@@ -1,20 +1,31 @@
-StereoStage plugin 0.8.6 — restored original slider settings
-=========================================================
+StereoStage plugin 0.8.7 — custom audio slider panel
+===================================================
 
-Plugin version: 0.8.6
+Plugin version: 0.8.7
 Native audio core: 0.8.4 (unchanged)
 
-This plugin-only update restores the original six range-backed settings
-controls and their original descriptions after the temporary 0.8.5 numeric
-field mitigation. The previous settings schema and values are restored:
-bitrate, complexity, expected packet loss, gain, width and balance are again
-sliders with their original min/max/step limits. The native Rust core, WASAPI
-path, Opus hooks and DSP algorithms are unchanged.
+The Settings page no longer registers the six bounded numeric controls as
+Discord-hosted GPUI Slider settings. It exposes an "Open audio controls"
+button instead. The panel displays six real sliders through Sunbird's
+`phoenix.ui.showFloatingPanel` `PageSection` track-slider API. Sunbird maps
+those controls to its custom `ModalSection::Track` renderer, not the
+Discord-hosted GPUI `Slider` component used for plugin Settings controls.
 
-The settings-page crash report is upstream Sunbird issue #1101. It reproduced
-with multiple sliders on unsupported Phoenix 2.0.102170 and was closed as an
-unsupported-version issue. Keep the original sliders and run the Discord
-Phoenix build offered as supported by the installed Sunbird release.
+The original slider titles, descriptions, ranges, steps and defaults are
+preserved exactly. On first load, 0.8.7 reads the previous six Settings values
+and migrates them to `phoenix.storage`; later changes are persisted there.
+Slider drags are debounced before being saved and sent to the unchanged native
+0.8.4 configuration interface. The Opus controls still apply live without a
+voice reconnect.
+
+This isolates StereoStage's controls from the hosted GPUI Slider path implicated
+in Sunbird issue #1101. That report covered Phoenix 2.0.102170 and does not
+establish a failure on the Windows x64 pin 2.0.101989. No native Rust source,
+WASAPI capture behavior, Phoenix Opus hooks or DSP algorithm was changed.
+
+The panel and real sliders still require a manual open-and-drag test in the
+user's Phoenix/Sunbird installation. Static source checks cannot prove a
+native renderer is crash-free on a running client.
 
 StereoStage native core 0.8.4 — adaptive Opus controls (validated release)
 ============================================================
