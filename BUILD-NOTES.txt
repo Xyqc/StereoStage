@@ -1,4 +1,22 @@
-StereoStage 0.8.4 — adaptive Opus controls (validated release)
+StereoStage plugin 0.8.6 — restored original slider settings
+=========================================================
+
+Plugin version: 0.8.6
+Native audio core: 0.8.4 (unchanged)
+
+This plugin-only update restores the original six range-backed settings
+controls and their original descriptions after the temporary 0.8.5 numeric
+field mitigation. The previous settings schema and values are restored:
+bitrate, complexity, expected packet loss, gain, width and balance are again
+sliders with their original min/max/step limits. The native Rust core, WASAPI
+path, Opus hooks and DSP algorithms are unchanged.
+
+The settings-page crash report is upstream Sunbird issue #1101. It reproduced
+with multiple sliders on unsupported Phoenix 2.0.102170 and was closed as an
+unsupported-version issue. Keep the original sliders and run the Discord
+Phoenix build offered as supported by the installed Sunbird release.
+
+StereoStage native core 0.8.4 — adaptive Opus controls (validated release)
 ============================================================
 
 Settings compatibility note
