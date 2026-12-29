@@ -33,13 +33,17 @@ StereoStage native core 0.8.4 — adaptive Opus controls (validated release)
 Settings compatibility note
 ---------------------------
 
-The original range sliders and their setting descriptions are retained. A
-similar crash was reported upstream when opening a multi-slider plugin settings
-page on unsupported Discord Phoenix 2.0.102170 with Sunbird 0.8.8
-(Sunbird issue #1101). The issue was closed as an unsupported-version problem.
-This is a Sunbird/Phoenix host compatibility issue; the plugin settings were
-not changed to number fields. Use the Discord build offered as supported by
-the installed Sunbird launcher.
+The six original sliders and their descriptions remain available in
+the custom audio-controls panel. The final Settings-page schema exposes an
+"Open audio controls" button rather than Discord-hosted GPUI Slider controls.
+The plugin reads the previous six setting values before replacing that
+schema, then migrates them into per-plugin storage.
+
+A similar crash was reported upstream when opening a multi-slider plugin
+settings page on Phoenix 2.0.102170 with Sunbird 0.8.8 (Sunbird issue #1101).
+That report does not establish a crash on the Windows x64 pin 2.0.101989.
+Plugin 0.8.7 routes its controls through Sunbird's custom track-slider
+renderer instead of Discord's hosted GPUI Slider component.
 
 Status
 ------
