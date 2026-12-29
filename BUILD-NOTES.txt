@@ -1,33 +1,16 @@
-StereoStage plugin 0.8.5 — settings UI compatibility patch
-==========================================================
-
-Plugin version: 0.8.5
-Native audio core: 0.8.4 (unchanged)
-
-The 0.8.5 JavaScript plugin changes the six bounded numeric settings
-(bit-rate, complexity, expected packet loss, microphone gain, stereo width
-and balance) from range-backed `number` controls into plain numeric fields.
-Sunbird treats a `number` setting with min/max/step as a slider; without those
-range properties it renders a numeric field instead. The plugin now clamps
-and snaps values in `configPayload()` to the same limits and increments used
-before, so the native configuration range is preserved.
-
-This avoids a multi-slider settings-page pattern associated with a Windows
-Discord crash on an unsupported Phoenix build. The related Sunbird report
-(#1101) reproduced a crash with three slider settings on Phoenix 2.0.102170;
-the maintainer closed it as an unsupported-version issue. This plugin-side
-change is a mitigation for the settings UI, not a substitute for using a
-Discord Phoenix build marked supported by the installed Sunbird release.
-
-No native Rust source, hooks, Opus controls, WASAPI capture path or DSP
-algorithm was changed. The native DLL remains version 0.8.4. Re-run the normal
-Windows build to regenerate the plugin bundle and refresh the matching DLL
-cache entry. A real Phoenix settings-page open test is still required after
-installing the new bundle; source inspection alone cannot confirm the UI
-renderer is crash-free on every Phoenix build.
-
 StereoStage 0.8.4 — adaptive Opus controls (validated release)
 ============================================================
+
+Settings compatibility note
+---------------------------
+
+The original range sliders and their setting descriptions are retained. A
+similar crash was reported upstream when opening a multi-slider plugin settings
+page on unsupported Discord Phoenix 2.0.102170 with Sunbird 0.8.8
+(Sunbird issue #1101). The issue was closed as an unsupported-version problem.
+This is a Sunbird/Phoenix host compatibility issue; the plugin settings were
+not changed to number fields. Use the Discord build offered as supported by
+the installed Sunbird launcher.
 
 Status
 ------
