@@ -12,7 +12,7 @@ Built for Sunbird, it combines a simple settings panel with a native Rust audio 
 - **Tune the codec live:** change bitrate, complexity, bandwidth, FEC and packet-loss settings while connected.
 - **Keep your audio chain:** preserve the original WASAPI capture format and Windows audio processing. StereoStage does not switch the microphone to RAW mode or bypass Equalizer APO/RNNoise.
 
-> **Version 0.8.4** is the current release. It adds automatic maximum-bandwidth selection, optional in-band FEC and expected packet-loss tuning, plus per-encoder live Opus control updates before the next encoded frame. The maintainer has reported a successful Windows x64 build, passing Cargo tests, successful Phoenix runtime hooks and Opus SET/GET readbacks, and a live bitrate change from 512,000 to 256,000 bit/s on the active encoder. Runtime checks confirmed zero Opus control failures, all observed packets carrying stereo TOC bits, and the original mono 48 kHz WASAPI capture format with mono packet passthrough unchanged. No RAW/system-processing bypass or IAudioClient2 property modification is included. FEC is optional and remains off by default; its benefit depends on the active Opus coding layer and receiver decoder.
+> **Plugin version 0.8.6** is the current release (native Rust core remains 0.8.4). It restores the original six slider controls and their original descriptions. The native core retains the validated adaptive bandwidth, optional FEC and live Opus controls, with the reported successful Windows x64 build, passing Cargo tests, Phoenix runtime hooks and active-encoder bitrate change from 512,000 to 256,000 bit/s. Use a Discord Phoenix build supported by your installed Sunbird release; the multi-slider crash report was tied to an unsupported Phoenix build, not a need to remove StereoStage's sliders.
 
 ---
 
@@ -206,7 +206,8 @@ Before sharing diagnostics, redact endpoint GUIDs, local usernames, private logs
 ## Project details
 
 - Repository: https://github.com/Xyqc/StereoStage
-- Current release: 0.8.4
+- Current plugin release: 0.8.6
+- Native core: 0.8.4
 - Platform: Windows x64
 - Integration: Discord Phoenix + Sunbird
 - Native module: Rust
