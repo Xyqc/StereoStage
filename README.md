@@ -12,7 +12,7 @@ Built for Sunbird, it combines a simple settings panel with a native Rust audio 
 - **Tune the codec live:** change bitrate, complexity, bandwidth, FEC and packet-loss settings while connected.
 - **Keep your audio chain:** preserve the original WASAPI capture format and Windows audio processing. StereoStage does not switch the microphone to RAW mode or bypass Equalizer APO/RNNoise.
 
-> **Plugin version 0.8.6** is the current release (native Rust core remains 0.8.4). It restores the original six slider controls and their original descriptions. The native core retains the validated adaptive bandwidth, optional FEC and live Opus controls, with the reported successful Windows x64 build, passing Cargo tests, Phoenix runtime hooks and active-encoder bitrate change from 512,000 to 256,000 bit/s. Use a Discord Phoenix build supported by your installed Sunbird release; the multi-slider crash report was tied to an unsupported Phoenix build, not a need to remove StereoStage's sliders.
+> **Plugin version 0.8.7** is the current release (native Rust core remains 0.8.4). The six original audio controls retain their exact descriptions, slider ranges and increments, but are now drawn in a dedicated audio-controls panel using Sunbird's custom track-slider API. Existing saved slider values are migrated automatically. This avoids the Discord-hosted GPUI Slider path implicated in settings-page crashes while keeping the controls as real sliders; no WASAPI, Opus hook or DSP implementation was changed.
 
 ---
 
@@ -89,6 +89,12 @@ Always install the newly generated `dist\stereo-stage.js` after rebuilding. It c
 
 Rejoin the voice channel after changing **Output channel mode** so Phoenix can recreate the encoder with the selected channel layout. Opus codec controls such as bitrate and complexity apply live and do not require a reconnect.
 
+## Audio controls panel
+
+The plugin's Settings page has an **Open audio controls** button. It opens a separate panel containing the six familiar sliders: bitrate, complexity, expected packet loss, microphone gain, stereo width and left/right balance. Their original titles, descriptions, minimums, maximums, increments and defaults are retained. Existing values from the previous Settings-page sliders are migrated to plugin storage on first load.
+
+These controls use Sunbird's custom track-slider API rather than Discord's hosted GPUI Slider component used by the native plugin-settings renderer. This is a renderer-path change only; it does not change the native audio algorithms or capture path. Slider changes are saved and applied to the active Opus encoder after a short pause in dragging.
+
 ## Recommended voice settings
 
 A balanced starting point for a mono microphone:
@@ -159,7 +165,7 @@ No GitHub Actions workflows or test recordings are included.
 
 - StereoStage is an unofficial integration. It is not affiliated with, endorsed by or supported by Discord.
 - Phoenix hooks depend on internal implementation details and structural signatures. A Phoenix update can change those internals; successful signature matching alone does not guarantee ABI compatibility.
-- Use the Discord Phoenix build marked supported by your installed Sunbird release. Sunbird maintainers documented a Windows settings-page crash with multiple sliders on unsupported Phoenix `2.0.102170` (Sunbird issue [#1101](https://github.com/sunbird-tools/sunbird/issues/1101)). StereoStage retains its original sliders; this is a host compatibility issue, not a reason to remove the plugin's range controls. To choose Sunbird's supported Windows build, close Phoenix and run `& "$env:LOCALAPPDATA\Sunbird\sunbird.exe" --install-discord`, then select the recommended build. See the [official Windows install guidance](https://sunbird.tools/).
+- Sunbird issue [#1101](https://github.com/sunbird-tools/sunbird/issues/1101) documented a similar multi-slider crash on Phoenix `2.0.102170`; it does not establish that `2.0.101989` is unsupported. Sunbird's Windows x64 manifest pins `2.0.101989`. Plugin 0.8.7 keeps the six original sliders but moves their rendering to Sunbird's custom track-control path, avoiding the Discord-hosted GPUI Slider component used by the Settings-page control renderer. See [Sunbird's Windows install guidance](https://sunbird.tools/).
 - Pseudo-stereo is synthetic. It cannot recover independent left/right microphone signals that were not captured.
 - The earlier WASAPI mono-to-stereo `Initialize` format substitution caused pitch/distortion problems and remains disabled. The original microphone capture format is preserved.
 - No RAW WASAPI mode is implemented. StereoStage does not modify `IAudioClient2::SetClientProperties`, disable Windows system processing, or bypass Equalizer APO/RNNoise.
@@ -206,7 +212,7 @@ Before sharing diagnostics, redact endpoint GUIDs, local usernames, private logs
 ## Project details
 
 - Repository: https://github.com/Xyqc/StereoStage
-- Current plugin release: 0.8.6
+- Current plugin release: 0.8.7
 - Native core: 0.8.4
 - Platform: Windows x64
 - Integration: Discord Phoenix + Sunbird
