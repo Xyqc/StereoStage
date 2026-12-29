@@ -1,5 +1,5 @@
 // @description Captures stereo audio on Windows and sends it to Discord through Sunbird.
-// @version 0.8.4
+// @version 0.8.6
 // @author Xyqc
 // @warning Unofficial Phoenix integration with version-sensitive native hooks. Force-stereo remains opt-in and preserves the original WASAPI capture format. Native-code approval is required.
 // @platform windows-x86_64
@@ -217,7 +217,7 @@ async function ensureNative() {
       "The .invalid URL is only a cache-miss fallback. Loader error: " + detail
     );
   }
-  logStatus("StereoStage 0.8.4 loaded. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
+  logStatus("StereoStage plugin 0.8.6 loaded with native core 0.8.4. The native module scans Phoenix media-core .text for unique, version-checked Opus send-path signatures. Force mode remains opt-in; check phoenix.ready and capture/Opus telemetry before relying on it.");
   return nativeLibraryId;
 }
 
